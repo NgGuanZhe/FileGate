@@ -202,8 +202,12 @@ mechanisms. Planned after the core gate has run stable.
   watcher catches up from the 64 MB event log at next sign-in.
 - Logs, `status.json` and `Restored\` are readable by all local users (paths and file names of what
   was checked). Fine on a personal PC; on a shared PC, treat them as visible to other users.
-- Hashing, scanning and moving re-open the file by path; a file changed in between is detected at
-  quarantine time (and kept, flagged) rather than prevented.
+- The file is write-locked while it is hashed and YARA-scanned, so the verdict matches the bytes.
+  Between the scan and the move it is free again; a swap there is caught by the post-move hash and
+  the file stays quarantined, flagged.
+- Rule updates download the latest YARA Forge core pack (not pinned, so updates keep working).
+- If Sysmon was already installed, Setup offers **K = keep mine** once you have merged
+  `config/sysmon-filegate.xml` into your config; the self-test then confirms the events arrive.
 
 ## Security notes for reviewers
 

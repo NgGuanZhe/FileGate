@@ -374,13 +374,15 @@ function Invoke-Yara([string]$path, [string]$bin) {
     $out = & (Join-Path $BinDir 'yara64.exe') '-C' '-a' '30' $bin $path 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Log 'warn' "yara scan failed (exit $LASTEXITCODE): $path - falling through to VT"
+        $script:yaraOk = $false
         return $null
     }
+    $script:yaraOk = $true
     return @{ ok = $true; hits = @($out | Where-Object { $_ } | ForEach-Object { ($_ -split '\s+')[0] }) }
 }
 
 # ---------------------------------------------------------------- quarantine
-function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [string]$image) {
+function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [string]$image, [bool]$isPe = $false) {
     try {
         # the watcher is elevated: refuse to move through a junction/symlink that unelevated code
         # could have swapped in after detection (would move a protected file instead)
@@ -399,13 +401,17 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
         # -ErrorAction Stop: a failed move (file in use, e.g. already running) must NOT fall through to a
         # hash of some other file and a false "quarantined" - the catch below reports it
         Move-Item -LiteralPath $path -Destination $dest -ErrorAction Stop
-        if (Test-Path -LiteralPath $path) { throw "source still present after move" }
+        # from here on the file IS in quarantine: always finish locking + recording it. A new file
+        # appearing at the old path is a new Sysmon event and gets its own check.
+        $moved = $null
+        try {
         # verify we moved the file we judged. If it was swapped between scan and move, KEEP it in
         # quarantine: moving it back into a user path from this elevated process could be redirected
         # by a junction planted meanwhile (admin file overwrite). A file swapped mid-quarantine is
         # suspicious anyway; the user can still release it with Restore.ps1.
         $moved = [string](Get-FileHash -LiteralPath $dest -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
-        if ($moved -ne $sha256) {
+        } catch { }
+        if ($moved -and $moved -ne $sha256) {
             Write-Log 'warn' "file changed between scan and quarantine - kept in quarantine for review: $path" @{ verdict = 'quarantined-swapped'; sha256 = $sha256; movedSha = $moved; image = $image }
             $reason = "$reason - FILE WAS SWAPPED during quarantine (scanned $sha256, moved $moved)"
             $sha256 = $moved
@@ -432,9 +438,9 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
             image           = $image
         } | ConvertTo-Json | Set-Content -LiteralPath $sidecar -Encoding UTF8
         $script:statusTicks = 0   # refresh the app's status on the next loop, not up to 30 s later
-        Send-Toast 'FileGate quarantined a file' "$leaf - $reason"
+        if ($aclOk) { Send-Toast 'FileGate quarantined a file' "$leaf - $reason" }
         Write-Log 'warn' "QUARANTINED: $path" @{
-            verdict = 'quarantined'; sha256 = $sha256; reason = $reason
+            verdict = $(if ($aclOk) { 'quarantined' } else { 'quarantined-acl-failed' }); sha256 = $sha256; reason = $reason
             quarantinedPath = $dest; image = $image; sidecar = $sidecar; aclLocked = $aclOk
             # static text only: a pasteable line containing the attacker-chosen filename is an injection
             restore = 'elevated PowerShell: run Restore.ps1 in C:\Program Files\FileGate (pick from list)'
@@ -443,6 +449,8 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
     } catch {
         Write-Log 'warn' "QUARANTINE FAILED - file still on disk: $path ($($_.Exception.Message))" @{ sha256 = $sha256; reason = $reason; image = $image }
         Send-Toast 'FileGate FAILED to quarantine' "$(Split-Path $path -Leaf) - $reason - still on disk, see logs"
+        # e.g. the program is running and holds its own file: try again in 10 min (up to 3 days)
+        if (Test-Path -LiteralPath $path) { Add-Deferred $path $image $isPe }
         return $false
     }
 }
@@ -507,8 +515,10 @@ function Get-CacheVerdict([string]$sha) {
     # value = "verdict|yyyyMMdd". Malware verdicts never expire; VT-unknown expires after 1 day; other
     # verdicts (clean, log-only, yara-only clean) after 7 days, so new detections and rule updates count.
     if (-not $script:State.cache.ContainsKey($sha)) { return $null }
-    $v, $d = ([string]$script:State.cache[$sha]) -split '\|', 2
+    $v, $d = (([string]$script:State.cache[$sha]) -split '\|')[0, 1]
     if ($v -like '*-quarantined') { return $v }
+    $parts = ([string]$script:State.cache[$sha]) -split '\|'
+    if ($parts.Count -lt 3 -or $parts[2] -ne [string](Get-RulesStamp)) { $script:State.cache.Remove($sha); return $null }
     $age = 999
     try { $age = ((Get-Date) - [datetime]::ParseExact($d, 'yyyyMMdd', $null)).TotalDays } catch { }
     $ttl = if ($v -eq 'vt-unknown-hash') { 1 } else { 7 }
@@ -516,8 +526,13 @@ function Get-CacheVerdict([string]$sha) {
     return $v
 }
 
+function Get-RulesStamp {
+    # rules update = new core.bin (no watcher restart): its write time versions every cached verdict
+    try { return (Get-Item -LiteralPath (Join-Path $RulesDir 'core.bin') -ErrorAction Stop).LastWriteTimeUtc.Ticks } catch { return 0 }
+}
+
 function Set-CacheVerdict([string]$sha, [string]$verdict) {
-    $script:State.cache[$sha] = $verdict + '|' + (Get-Date -Format 'yyyyMMdd')
+    $script:State.cache[$sha] = $verdict + '|' + (Get-Date -Format 'yyyyMMdd') + '|' + (Get-RulesStamp)
     if ($script:State.cache.Count -gt 1000) {
         # Known limit: simple cap - drop non-malware verdicts on overflow; malware verdicts are kept so
         # a later copy is still re-quarantined instantly. Upgrade to LRU if 1000 malware hashes ever matter.
@@ -543,6 +558,7 @@ function Add-Deferred([string]$path, [string]$image, [bool]$isPe) {
 }
 
 function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false) {
+    $hold = $null
     try {
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Log 'info' "vanished before processing (likely Defender): $path" @{ verdict = 'vanished'; image = $image }
@@ -556,7 +572,12 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             return
         }
         $sha = $null
-        try { $sha = [string](Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower() }
+        # Hash and YARA must judge the SAME bytes: keep a handle that denies writers, renames and
+        # deletes (FileShare.Read) from the hash until YARA is done. Readers - yara64 - still get in.
+        try {
+            $hold = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+            $sha = [string](Get-FileHash -InputStream $hold -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+        }
         catch {
             # sharing violation / mid-write: requeue instead of dropping; count arrives as a parameter
             if ($retries -lt 3) {
@@ -568,11 +589,16 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             return
         }
         if ((Get-AllowList).ContainsKey($sha)) {
+            $hold.Dispose()
             Write-Log 'info' "allowlisted (restored by user): $path" @{ verdict = 'allowlisted'; sha256 = $sha; image = $image }
             return
         }
         $cached = Get-CacheVerdict $sha
+        # a local-only verdict must not stand in for a VT check that applies now (key added since,
+        # or the same bytes turned up outside the folder that was out of VT scope)
+        if ($cached -in 'yara-only-clean', 'yara-logonly' -and $Config.vt_api_key -and (Get-VtScope $path $isPe) -eq 'vt') { $cached = $null }
         if ($cached) {
+            $hold.Dispose()
             if ($cached -like '*-quarantined') {
                 # known malware again (2nd copy, re-extracted zip): quarantine instantly, no VT quota spent
                 $null = Invoke-Quarantine $path $sha "known malware (seen before: $cached)" $image
@@ -584,12 +610,13 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
 
         # --- YARA layer (local, free). $null = engine unavailable/failed -> fall through to VT, never "clean"
         $yara = Invoke-Yara $path (Join-Path $RulesDir 'core.bin')
+        $hold.Dispose()   # verdict bytes fixed; the move below needs the file free
         $soft = @()
         if ($yara) {
             $hard = @($yara.hits | Where-Object { -not (Test-LogOnlyToken $_) })
             $soft = @($yara.hits | Where-Object { Test-LogOnlyToken $_ })
             if ($hard.Count -gt 0) {
-                $ok = Invoke-Quarantine $path $sha ("YARA malware rule: " + ($hard -join ', ')) $image
+                $ok = Invoke-Quarantine $path $sha ("YARA malware rule: " + ($hard -join ', ')) $image $isPe
                 if ($ok) { Set-CacheVerdict $sha 'yara-quarantined' }
                 return
             }
@@ -641,7 +668,7 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         if ($v) {
             $action = Get-VtAction $v
             if ($action -eq 'quarantine') {
-                $ok = Invoke-Quarantine $path $sha "VT: $($v.malicious) engines malicious ($($v.highSignal) stealer/RAT-class)" $image
+                $ok = Invoke-Quarantine $path $sha "VT: $($v.malicious) engines malicious ($($v.highSignal) stealer/RAT-class)" $image $isPe
                 if ($ok) { Set-CacheVerdict $sha 'vt-quarantined' }
                 return
             }
@@ -659,7 +686,7 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         Add-Deferred $path $image $isPe
     } catch {
         Write-Log 'warn' "process-file error for $path : $($_.Exception.Message)" @{ image = $image }
-    }
+    } finally { if ($hold) { $hold.Dispose() } }
 }
 
 # ---------------------------------------------------------------- VT analysis poll
@@ -741,8 +768,8 @@ function Write-Status {
         [ordered]@{
             heartbeat = $now.ToUniversalTime().ToString('o'); version = 'rev 3.2'
             defenderRtp = $script:rtp; vtKey = [bool]$Config.vt_api_key; vtUsedToday = $used; vtCap = $Config.vt_daily_cap
-            sysmon = ((Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status -eq 'Running')
-            yara = (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) -and (Test-Path -LiteralPath (Join-Path $BinDir 'yara64.exe'))
+            sysmon = ((Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status -eq 'Running') -and ($script:channelOk -ne $false)
+            yara = (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) -and (Test-Path -LiteralPath (Join-Path $BinDir 'yara64.exe')) -and ($script:yaraOk -ne $false)
             waiting = $script:Pending.Count + @($script:Deferred).Count + @($script:VtPoll).Count + @($script:RetryQueue).Count
             quarantine = $q
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
@@ -868,8 +895,12 @@ while ($true) {
         $events = @()
         try {
             $xpath = "*[System[(EventID=11 or EventID=15 or EventID=29) and EventRecordID>=$bk]]"
-            $events = @(Get-WinEvent -LogName $EventLog -Oldest -FilterXPath $xpath -MaxEvents 200 -ErrorAction SilentlyContinue)
-        } catch { }
+            $events = @(Get-WinEvent -LogName $EventLog -Oldest -FilterXPath $xpath -MaxEvents 200 -ErrorAction Stop)
+            $script:channelOk = $true
+        } catch {
+            # "no events found" is a successful empty read; anything else = the sensor is blind
+            $script:channelOk = ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*')
+        }
         if ($events.Count -gt 0) {
             if ($bk -gt 0 -and $events[0].RecordId -gt ($bk + 1)) {
                 Write-Log 'warn' "event log gap (rolled while down): resuming at record $($events[0].RecordId)"

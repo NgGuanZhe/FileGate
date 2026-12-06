@@ -87,7 +87,10 @@ if ($meta) {
 Write-Host ''
 # the bytes being released must be the ones that were judged (sidecar hash)
 $qsha = [string](Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLower()
-if ($meta -and $meta.sha256 -and $qsha -ne ([string]$meta.sha256).ToLower()) {
+if (-not $meta -or -not $meta.sha256) {
+    Write-Host 'No record (.json sidecar) for this file - cannot confirm what it is, not releasing.' -ForegroundColor Red; exit 1
+}
+if ($qsha -ne ([string]$meta.sha256).ToLower()) {
     Write-Host "Quarantined file does not match its recorded hash ($qsha vs $($meta.sha256)) - not releasing." -ForegroundColor Red; exit 1
 }
 $ans = if ($Yes) { 'y' } else { Read-Host "Release this file to $RestoreDir ? [y/N]" }

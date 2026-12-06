@@ -134,16 +134,26 @@ if (-not $UpdateRules) {
 
     # remember whether FileGate installed Sysmon, so Uninstall only removes what we added
     $sysmonOwned = Join-Path $Root '.sysmon-installed-by-filegate'
-    if ($svc -and -not (Test-Path -LiteralPath $sysmonOwned)) {
+    $sysmonExternal = Join-Path $Root '.sysmon-config-external'
+    if ($svc -and (Test-Path -LiteralPath $sysmonExternal)) {
+        Write-Host 'Sysmon config is managed by you (merged FileGate rules) - left as is; the self-test below checks it.' -ForegroundColor DarkGray
+    } elseif ($svc -and -not (Test-Path -LiteralPath $sysmonOwned)) {
         Write-Host ''
         Write-Host 'Sysmon is ALREADY installed on this PC (another tool may rely on it).' -ForegroundColor Yellow
         Write-Host "FileGate's config replaces the current one and turns off Sysmon's other logging (processes, network...)." -ForegroundColor Yellow
-        if ((Read-Host 'Replace the existing Sysmon config with FileGate''s? [y/N]') -notmatch '^[yY]$') {
-            throw 'Stopped: existing Sysmon left untouched. Merge config\sysmon-filegate.xml into your Sysmon config yourself, then re-run Setup.'
-        }
+        Write-Host '  R = replace it with FileGate''s config'
+        Write-Host '  K = keep mine - I have merged config\sysmon-filegate.xml into it (FileGate never touches it again)'
+        $ans = Read-Host 'R / K / Enter = stop'
+        if ($ans -match '^[kK]$') {
+            Set-Content -LiteralPath $sysmonExternal -Value (Get-Date -Format o)
+            Write-Host 'Keeping your Sysmon config. The self-test below confirms FileGate gets the events it needs.' -ForegroundColor Green
+        } elseif ($ans -notmatch '^[rR]$') {
+            throw 'Stopped: existing Sysmon left untouched. Merge config\sysmon-filegate.xml into your Sysmon config, then re-run Setup and pick K.'
+        } else {
         $rc = Invoke-Native $sysmonExe @('-c', (Join-Path $Root 'sysmon-filegate.xml'))
         if ($rc -ne 0) { throw "Sysmon config update failed (exit $rc)" }
         Write-Host 'Existing Sysmon now uses the FileGate config (Uninstall will leave Sysmon installed).' -ForegroundColor Green
+        }
     } elseif ($svc) {
         Write-Host 'Sysmon service present - updating config only.' -ForegroundColor DarkGray
         $rc = Invoke-Native $sysmonExe @('-c', (Join-Path $Root 'sysmon-filegate.xml'))
@@ -244,10 +254,22 @@ if (-not $UpdateRules) {
             Write-Host 'Uploaded files are shared by VirusTotal with security vendors and premium users. Scripts are never uploaded.' -ForegroundColor DarkGray
             $up = Read-Host 'Upload unknown executables to VirusTotal? [y/N]'
             $cfg | Add-Member -NotePropertyName upload_enabled -NotePropertyValue ($up -match '^[yY]$') -Force
+            $cfg | Add-Member -NotePropertyName upload_consent -NotePropertyValue 1 -Force
             $cfg | ConvertTo-Json -Depth 5 | Set-Content $cfgPath -Encoding UTF8
             Write-Host ("Uploads " + $(if ($cfg.upload_enabled) { 'ON' } else { 'OFF (hash lookups only)' }) + " - change upload_enabled in $cfgPath any time.") -ForegroundColor Green
         }
-    } else { Write-Host 'VT key already configured.' -ForegroundColor DarkGray }
+    } else {
+        Write-Host 'VT key already configured.' -ForegroundColor DarkGray
+        # installs from before uploads became opt-in had them ON by default: ask once
+        if ($cfg.upload_enabled -eq $true -and -not $cfg.upload_consent) {
+            Write-Host 'Uploads of unknown executables to VirusTotal are ON (old default). Uploaded files are shared with security vendors and premium users.' -ForegroundColor Yellow
+            $up = Read-Host 'Keep uploading unknown executables? [y/N]'
+            $cfg.upload_enabled = ($up -match '^[yY]$')
+            $cfg | Add-Member -NotePropertyName upload_consent -NotePropertyValue 1 -Force
+            $cfg | ConvertTo-Json -Depth 5 | Set-Content $cfgPath -Encoding UTF8
+            Write-Host ("Uploads " + $(if ($cfg.upload_enabled) { 'ON' } else { 'OFF (hash lookups only)' })) -ForegroundColor Green
+        }
+    }
 }
 
 # ---------------------------------------------------------------- Defender
@@ -342,6 +364,8 @@ if (-not $UpdateRules) {
     } else {
         Write-Host 'SELF-TEST FAILED: the test file was not quarantined within 90 s.' -ForegroundColor Red
         Write-Host "Check $Root\Logs\filegate-$(Get-Date -Format yyyyMMdd).jsonl and the Sysmon service, then re-run Setup." -ForegroundColor Red
+        Write-Host 'Setup did NOT verify protection.' -ForegroundColor Red
+        exit 1
     }
 }
 
