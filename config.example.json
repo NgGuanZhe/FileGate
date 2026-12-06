@@ -8,7 +8,7 @@
   "gated_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".lnk", ".jar", ".iso", ".reg", ".chm", ".msix", ".appx", ".vhd", ".vhdx"],
   "executable_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".sys", ".ocx", ".msix", ".appx"],
   "incomplete_suffixes": [".!qb", ".part", ".crdownload", ".partial", ".download"],
-  "vt_signed_skip_paths": ["\\appdata\\local\\", "\\appdata\\roaming\\"],
+  "vt_signed_skip_paths": ["\\appdata\\local\\", "\\appdata\\roaming\\", "c:\\windows\\", "c:\\program files\\", "c:\\program files (x86)\\"],
   "vt_script_skip_paths": ["\\node_modules\\", "\\site-packages\\", "\\.vscode\\extensions\\", "\\appdata\\local\\programs\\", "\\appdata\\roaming\\npm\\"],
   "yara_logonly_name_tokens": ["HACKTOOL", "HKTL", "PUA", "PUP", "KEYGEN", "KMS", "ACTIVATOR"],
   "yara_malware_name_tokens": ["MALWARE", "TROJAN", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE", "WIPER", "IMPLANT", "LOADER", "RAT"],

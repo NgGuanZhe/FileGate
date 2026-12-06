@@ -453,7 +453,11 @@ function Get-VtScope([string]$path, [bool]$isPe) {
     if ($isPe -or @($Config.executable_extensions) -contains $ext) {
         $inUpdateDir = $false
         foreach ($s in $Config.vt_signed_skip_paths) { if ($l.Contains($s)) { $inUpdateDir = $true } }
-        if ($l.Contains('\appdata\local\temp\')) { $inUpdateDir = $false }
+        # user-writable spots inside those trees never skip: Temp, and the C:\Windows dirs any user
+        # can drop files into (classic AppLocker-bypass locations)
+        foreach ($w in '\appdata\local\temp\', 'c:\windows\temp\', 'c:\windows\tasks\', 'c:\windows\tracing\', '\spool\drivers\color\') {
+            if ($l.Contains($w)) { $inUpdateDir = $false }
+        }
         if ($inUpdateDir) {
             $sig = $null
             try { $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop } catch { }
@@ -717,6 +721,33 @@ function Test-PendingReady($it) {
     return 'wait'
 }
 
+# ---------------------------------------------------------------- stability gate step (all pending entries)
+function Invoke-PendingStep {
+    foreach ($k in @($script:Pending.Keys)) {
+        $it = $script:Pending[$k]
+        $state = Test-PendingReady $it
+        # followed a rename (app.exe.crdownload -> app.exe): re-key under the new name so a later
+        # Event 15/11 for app.exe joins this entry instead of queuing a second check
+        $nk = ([string]$it.path).ToLower()
+        if ($state -ne 'dup' -and $nk -ne $k) {
+            $script:Pending.Remove($k)
+            if ($script:Pending.ContainsKey($nk)) { continue }   # already queued under the final name
+            $script:Pending[$nk] = $it; $k = $nk
+        }
+        $ageSec = ([datetime]::UtcNow.Ticks - [int64]$it.queuedTicks) / $TicksPerSec
+        # Known limit: 24 h ceiling for a file that never settles (e.g. a VM disk in use); checked as-is then
+        if ($state -eq 'dup') { $script:Pending.Remove($k); continue }
+        if ($state -eq 'churn') {
+            Write-Log 'warn' "file keeps changing with no writer for 10 min - checking now: $($it.path)" @{ image = $it.image }
+            Process-File $it.path $it.image 0 ([bool]$it.isPe); continue
+        }
+        if ($state -ne 'wait' -or $ageSec -gt 86400) {
+            $script:Pending.Remove($k)
+            Process-File $it.path $it.image 0 ([bool]$it.isPe)
+        }
+    }
+}
+
 # ---------------------------------------------------------------- startup
 # single instance: exclusive lock in the admin-only install dir
 try {
@@ -809,21 +840,7 @@ while ($true) {
         }
 
         # --- 2. stability gate (no fixed cutoff: a 2-hour torrent is checked when its writer lets go)
-        foreach ($k in @($script:Pending.Keys)) {
-            $it = $script:Pending[$k]
-            $state = Test-PendingReady $it
-            $ageSec = ([datetime]::UtcNow.Ticks - [int64]$it.queuedTicks) / $TicksPerSec
-            # Known limit: 24 h ceiling for a file that never settles (e.g. a VM disk in use); checked as-is then
-            if ($state -eq 'dup') { $script:Pending.Remove($k); continue }
-            if ($state -eq 'churn') {
-                Write-Log 'warn' "file keeps changing with no writer for 10 min - checking now: $($it.path)" @{ image = $it.image }
-                Process-File $it.path $it.image 0 ([bool]$it.isPe); continue
-            }
-            if ($state -ne 'wait' -or $ageSec -gt 86400) {
-                $script:Pending.Remove($k)
-                Process-File $it.path $it.image 0 ([bool]$it.isPe)
-            }
-        }
+        Invoke-PendingStep
 
         # --- 3. due retries (locked files) and deferred VT checks
         $now = [datetime]::UtcNow.Ticks

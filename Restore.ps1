@@ -64,7 +64,11 @@ $origPath = if ($meta) { [string]$meta.originalPath } else { '' }
 # leaf only - the original FOLDER is never used for writing; Split-Path -Leaf cannot yield '..' or '\'
 $leaf = if ($origPath) { Split-Path $origPath -Leaf } else { (Split-Path $File -Leaf) -replace '\.quarantined$', '' }
 # keep Restored\<name> under MAX_PATH (260) for PS 5.1: long names are cut, extension kept
-if ($leaf.Length -gt 100) { $ext = [IO.Path]::GetExtension($leaf); $leaf = $leaf.Substring(0, 100 - $ext.Length) + $ext }
+if ($leaf.Length -gt 100) {
+    $ext = [IO.Path]::GetExtension($leaf)
+    if ($ext.Length -gt 20) { $ext = $ext.Substring(0, 20) }   # a 105-char "extension" would make the cut negative
+    $leaf = $leaf.Substring(0, 100 - $ext.Length) + $ext
+}
 
 Write-Host ''
 Write-Host "File:        $File"

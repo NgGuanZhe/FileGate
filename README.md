@@ -55,10 +55,10 @@ FileGate app (Start menu, runs as you, read-only)
   | File | YARA | VirusTotal |
   |---|---|---|
   | Anything downloaded (mark-of-the-web) | ✓ | ✓ |
-  | Executable / DLL anywhere outside app-update folders — signed or not (Downloads, Desktop, Temp, USB, torrents) | ✓ | ✓ |
+  | Executable / DLL anywhere else — signed or not (Downloads, Desktop, Temp, USB, torrents) | ✓ | ✓ |
   | Script outside dev/app-update folders (Startup, Temp, Desktop, ProgramData, USB...) | ✓ | ✓ |
   | Script inside `node_modules`, `site-packages`, VS Code extensions, app-update folders | ✓ | — |
-  | Validly signed executable in `AppData` app-update folders, not downloaded (Discord/Chrome/Teams updates) | ✓ | — |
+  | Validly signed executable, not downloaded, in `C:\Windows`, `C:\Program Files*` or `AppData` app folders (Windows/app updates, installers) — except Temp and the user-writable `C:\Windows` spots | ✓ | — |
 
   A known-malware hash seen again (second copy, re-extracted zip) is quarantined instantly
   with no VT lookup. When VT is offline or the quota is spent, files wait in a retry queue.
