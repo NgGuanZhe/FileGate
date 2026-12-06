@@ -6,3 +6,8 @@ Quarantine/
 state.json
 config.json
 docs/
+allowlist.json
+Restored/
+watcher.lock
+state.json.bad
+.private/

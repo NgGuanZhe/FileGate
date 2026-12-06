@@ -13,8 +13,7 @@ ProgramData — FileGate checks it automatically:
    stealer) — restore it if you trust it.
 
 **Quarantined** = moved to `Quarantine\`, locked to Administrators-only, renamed so it
-can't be double-clicked, toast notification shown, targeted Defender scan of the source
-folder. Every quarantined file keeps a sidecar `.json` (original path, hash, reason), and
+can't be double-clicked, toast notification shown. Every quarantined file keeps a sidecar `.json` (original path, hash, reason), and
 `Restore.ps1` puts it back — nothing is ever pasted from a log into a shell.
 
 Cracked-software policy: detections that are mostly *HackTool/PUP-class* (KMS activators,
@@ -51,16 +50,17 @@ Watcher.ps1 (PowerShell, starts at logon, ~5 s poll)
   | File | YARA | VirusTotal |
   |---|---|---|
   | Anything downloaded (mark-of-the-web) | ✓ | ✓ |
-  | Unsigned executable / DLL (cracks, sideloads) | ✓ | ✓ |
+  | Executable / DLL anywhere outside app-update folders — signed or not (Downloads, Desktop, Temp, USB, torrents) | ✓ | ✓ |
   | Script outside dev/app-update folders (Startup, Temp, Desktop, ProgramData, USB...) | ✓ | ✓ |
   | Script inside `node_modules`, `site-packages`, VS Code extensions, app-update folders | ✓ | — |
-  | Validly signed executable that was not downloaded (app/Windows updates) | ✓ | — |
+  | Validly signed executable in `AppData` app-update folders, not downloaded (Discord/Chrome/Teams updates) | ✓ | — |
 
   A known-malware hash seen again (second copy, re-extracted zip) is quarantined instantly
   with no VT lookup. When VT is offline or the quota is spent, files wait in a retry queue.
   No key = YARA-only mode (still useful).
-- Privacy: hash lookups and YARA are private. Only unknown *executables* and downloaded
-  files are uploaded (config: `upload_enabled`); your own local scripts never are.
+- Privacy: hash lookups and YARA are private. Only unknown *executables* are uploaded
+  (config: `upload_enabled`). Scripts, `.reg` and `.lnk` files — even downloaded ones — get a
+  private hash lookup only and are never uploaded.
 
 ## Install (any Windows 10/11 laptop, Home or Pro)
 
@@ -136,12 +136,13 @@ mechanisms. Planned after the core gate has run stable.
 - The watcher runs elevated, so it runs from `C:\Program Files\FileGate`: Administrators +
   SYSTEM full control, Users read-only, owned by Administrators. Unelevated code cannot
   rewrite the scripts, stage payloads, or rename the folder (or its parent) away.
-  `config.json` (VT key) and `Quarantine\` are Administrators + SYSTEM only.
+  `config.json` (VT key), `Quarantine\` and `.private\` (VT upload temp files) are
+  Administrators + SYSTEM only.
 - `Quarantine\` is excluded from Defender (so our verdicts stay inspectable and restores
   are possible). Quarantined files have ownership moved to Administrators so the
   downloading user cannot re-grant access from unelevated code. The quarantine move refuses
-  paths that pass through a junction/symlink and re-hashes the moved file, so a file swapped
-  after detection is put back instead of quarantined. If you'd rather Defender delete
+  paths that pass through a junction/symlink and re-hashes the moved file; a file swapped
+  after detection stays in quarantine, flagged, and is never moved back by the elevated watcher. If you'd rather Defender delete
   quarantined files, remove the exclusion.
 - Quarantine is *move + strip inheritance + admins-only* — not encryption. An
   administrator can restore anything (via `Restore.ps1`); that's the point.

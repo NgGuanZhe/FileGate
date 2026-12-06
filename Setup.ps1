@@ -8,7 +8,7 @@
 # The repo is SOURCE only. Setup INSTALLS to C:\Program Files\FileGate, which Windows already
 # protects (users read-only, no rename/delete of the folder or its parent). The elevated
 # watcher must never run from a location unelevated code can rename or rewrite - a user
-# folder like C:\Tools can be renamed away and recreated (third review 1.5b).
+# folder like C:\Tools can be renamed away and recreated.
 # Downloads at install time (nothing binary is committed to the repo):
 #   - Sysmon (Microsoft Sysinternals; Win11+ = current, Win10 = archived build) - Microsoft-signature-checked
 #   - yara64.exe / yarac64.exe (VirusTotal official release, pinned tag, TLS, zip hash printed)
@@ -28,7 +28,7 @@ if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (right-cli
 
 function Assert-MicrosoftSigned([string]$exe) {
     $sig = Get-AuthenticodeSignature $exe
-    # exact subject, not substring "Microsoft" (SE-6)
+    # exact subject, not substring "Microsoft"
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -ne 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US') {
         throw "Signature check FAILED for $exe (status: $($sig.Status), subject: $($sig.SignerCertificate.Subject))"
     }
@@ -48,8 +48,8 @@ function Invoke-Native([string]$exe, [string[]]$argList) {
 }
 
 function New-Stage {
-    # staging INSIDE the protected install dir (never %TEMP%, which unelevated code can watch) (SE-7)
-    $stage = Join-Path $Root ('.stage-' + [guid]::NewGuid().ToString('N'))
+    # staging in the admin-only .private\ dir (never %TEMP%, which unelevated code can watch/write)
+    $stage = Join-Path $Root ('.private\stage-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     return $stage
 }
@@ -60,7 +60,7 @@ Write-Host "== FileGate Setup (rev 3) - installing to $Root ==" -ForegroundColor
 
 # ---------------------------------------------------------------- install files + folders + config
 if (-not $UpdateRules) {
-    foreach ($d in @('', 'bin', 'rules', 'Logs', 'Quarantine', 'Restored')) {
+    foreach ($d in @('', 'bin', 'rules', 'Logs', 'Quarantine', 'Restored', '.private')) {
         $p = Join-Path $Root $d
         if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
     }
@@ -81,17 +81,18 @@ if (-not $UpdateRules) {
     # ---------------------------------------------------------------- ACLs
     # Install dir: Administrators + SYSTEM full, Users read+execute (Explorer can open Restored\ and
     # Logs\), owned by Administrators. Secrets and malware get no user access at all:
-    #   config.json (VT API key), Quarantine\ (the files FileGate judged malicious).
+    #   config.json (VT API key), Quarantine\ (the files FileGate judged malicious),
+    #   .private\ (download staging, VT upload copies and the API-key header file).
     & icacls.exe $Root /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not set ACLs on $Root (exit $LASTEXITCODE)" }
     & icacls.exe $Root /setowner '*S-1-5-32-544' /T /C | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not set owner on $Root tree (exit $LASTEXITCODE)" }
-    foreach ($p in @((Join-Path $Root 'config.json'), (Join-Path $Root 'Quarantine'))) {
+    foreach ($p in @((Join-Path $Root 'config.json'), (Join-Path $Root 'Quarantine'), (Join-Path $Root '.private'))) {
         $inh = if (Test-Path $p -PathType Container) { '(OI)(CI)' } else { '' }
         & icacls.exe $p /inheritance:r /grant "*S-1-5-32-544:${inh}F" /grant "*S-1-5-18:${inh}F" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "could not lock $p (exit $LASTEXITCODE)" }
     }
-    Write-Host 'ACLs set: users read-only; config.json + Quarantine admin-only; owner Administrators.' -ForegroundColor Green
+    Write-Host 'ACLs set: users read-only; config.json, Quarantine, .private admin-only; owner Administrators.' -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------- Sysmon
@@ -115,7 +116,7 @@ if (-not $UpdateRules) {
             Move-Item -LiteralPath $f.FullName -Destination $sysmonExe -Force
         } finally { Remove-Stage $stage }
     }
-    # verify EVERY time before executing - rerun must not trust a possibly-replaced binary (ag #13b)
+    # verify EVERY time before executing - a rerun must not trust a possibly-replaced binary
     Assert-MicrosoftSigned $sysmonExe
     Write-Host 'Sysmon signature verified (exact Microsoft subject).' -ForegroundColor Green
 
@@ -143,7 +144,7 @@ if (-not $UpdateRules) {
         $stage = New-Stage
         try {
             $zip = Join-Path $stage 'dl.zip'
-            # pinned release tag + pinned asset (aud minor: 'latest' + versioned filename 404s later)
+            # pinned release tag + pinned asset ('latest' + a versioned filename would 404 later)
             Get-FileFromWeb 'https://github.com/virustotal/yara/releases/download/v4.6.0/yara-4.6.0-2443-win64.zip' $zip
             $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
             Write-Host "  zip sha256: $hash"
@@ -183,7 +184,7 @@ try {
 Write-Host 'Compiling rules...' -ForegroundColor Cyan
 $yarac = Join-Path $Root 'bin\yarac64.exe'
 if (-not (Test-Path $yarac)) { throw 'yarac64.exe missing - run full setup first' }
-# ponytail: local test rules compiled into core.bin (they gate the self-test path)
+# local test rules are compiled into core.bin (they gate the self-test path)
 $rc = Invoke-Native $yarac @((Join-Path $Root 'rules\forge-core.yar'), (Join-Path $Root 'rules\local-test.yar'), (Join-Path $Root 'rules\core.tmp.bin'))
 if ($rc -ne 0 -or -not (Test-Path (Join-Path $Root 'rules\core.tmp.bin'))) {
     Remove-Item (Join-Path $Root 'rules\core.tmp.bin') -Force -ErrorAction SilentlyContinue
@@ -237,7 +238,7 @@ if (-not $UpdateRules) {
 if (-not $UpdateRules) {
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Root\Watcher.ps1`""
-    # ExecutionTimeLimit 0 = no 72h default kill: the watcher is meant to run until logoff (aud #9)
+    # ExecutionTimeLimit 0 = no 72h default kill: the watcher is meant to run until logoff
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
     $task = Get-ScheduledTask -TaskName 'FileGate' -ErrorAction SilentlyContinue
@@ -251,6 +252,13 @@ if (-not $UpdateRules) {
             -Principal $principal -Settings $settings -Force | Out-Null
         Write-Host 'Scheduled task registered (runs at logon).' -ForegroundColor Green
     }
+    # a running watcher holds watcher.lock and the task ignores a second start - stop it first so
+    # updated scripts/config actually take effect
+    if ((Get-ScheduledTask -TaskName 'FileGate').State -eq 'Running') {
+        Stop-ScheduledTask -TaskName 'FileGate'
+        Start-Sleep -Seconds 2
+        Write-Host 'Stopped the running watcher to load the new version.' -ForegroundColor DarkGray
+    }
     Start-ScheduledTask -TaskName 'FileGate'
     Write-Host 'Watcher started.' -ForegroundColor Green
 
@@ -258,7 +266,8 @@ if (-not $UpdateRules) {
     Start-Sleep -Seconds 10   # let the watcher boot and set its bookmark first
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'
     $testPath = Join-Path $env:USERPROFILE "Downloads\filegate-selftest-$stamp.ps1"
-    Set-Content -Path $testPath -Value "FILEGATE_QUARANTINE_TEST $stamp" -Encoding ASCII
+    # marker split in two so Setup.ps1 itself never matches the self-test YARA rule (the repo is scanned too)
+    Set-Content -Path $testPath -Value (('FILEGATE_QUARANTINE_' + 'TEST') + " $stamp") -Encoding ASCII
     Write-Host ''
     Write-Host "Self-test: created $testPath" -ForegroundColor Cyan
     Write-Host 'Expect a quarantine toast + the file moving to Quarantine\ within ~30 s.'

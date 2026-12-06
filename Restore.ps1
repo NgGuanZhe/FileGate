@@ -39,6 +39,11 @@ if (-not $File) {
     $File = $items[$n - 1].FullName
 }
 if (-not (Test-Path -LiteralPath $File)) { Write-Host "Quarantined file not found: $File" -ForegroundColor Red; exit 1 }
+# only real quarantined binaries from this install's Quarantine\ (not a sidecar .json picked by tab-completion)
+$File = (Resolve-Path -LiteralPath $File).ProviderPath
+if ((Split-Path $File -Parent) -ne $QuarDir -or $File -notlike '*.quarantined') {
+    Write-Host "Not a quarantined file from $QuarDir : $File" -ForegroundColor Red; exit 1
+}
 
 # ---------------------------------------------------------------- read metadata
 $sidecar = "$File.json"
@@ -47,6 +52,8 @@ if (Test-Path -LiteralPath $sidecar) { $meta = Get-Content -LiteralPath $sidecar
 $origPath = if ($meta) { [string]$meta.originalPath } else { '' }
 # leaf only - the original FOLDER is never used for writing; Split-Path -Leaf cannot yield '..' or '\'
 $leaf = if ($origPath) { Split-Path $origPath -Leaf } else { (Split-Path $File -Leaf) -replace '\.quarantined$', '' }
+# keep Restored\<name> under MAX_PATH (260) for PS 5.1: long names are cut, extension kept
+if ($leaf.Length -gt 100) { $ext = [IO.Path]::GetExtension($leaf); $leaf = $leaf.Substring(0, 100 - $ext.Length) + $ext }
 
 Write-Host ''
 Write-Host "File:        $File"

@@ -5,12 +5,11 @@
 # VT optional (no key = YARA-only mode).
 # Engine: Windows PowerShell 5.1 (WinRT toasts need 5.1; uploads use in-box curl.exe).
 #
-# rev 3 (third review): cached-malware re-quarantine + restore allowlist, writer-handle
-# stability gate keyed by path (no 300 s cutoff), Event 29 + incomplete-suffix rename
-# tracking, high-signal VT ceiling + compound malware tokens, junction/hash checks around
-# the quarantine move, VT scope (executables / downloaded / scripts outside dev+update
-# paths; signed non-downloaded executables YARA-only), persistent VT-deferred queue,
-# VT poll backoff, YARA timeout, Defender RTP check, short quarantine names.
+# rev 3: cached-malware re-quarantine + restore allowlist, writer-handle stability gate
+# keyed by path (no fixed cutoff), Event 29 + incomplete-suffix rename tracking, high-signal
+# VT ceiling + compound malware tokens, junction/hash checks around the quarantine move,
+# VT scope policy, persistent VT-deferred queue, VT poll backoff, YARA timeout, Defender
+# RTP check, short quarantine names, admin-only .private\ for the API key and upload copies.
 
 #Requires -Version 5.1
 $ErrorActionPreference = 'Continue'
@@ -75,7 +74,7 @@ $Config.vt_high_signal_min  = [Math]::Max(1, [int]$Config.vt_high_signal_min)
 foreach ($f in 'yara_logonly_name_tokens', 'yara_malware_name_tokens', 'vt_malware_class_tokens', 'vt_nuisance_class_tokens', 'vt_high_signal_tokens') {
     $Config.$f = @($Config.$f | ForEach-Object { "$_".ToUpper() })
 }
-foreach ($f in 'gated_extensions', 'executable_extensions', 'upload_extensions', 'incomplete_suffixes', 'vt_script_skip_paths') {
+foreach ($f in 'gated_extensions', 'executable_extensions', 'upload_extensions', 'incomplete_suffixes', 'vt_script_skip_paths', 'vt_signed_skip_paths') {
     if ($null -eq $Config.$f) { $Config | Add-Member -NotePropertyName $f -NotePropertyValue @() -Force }
     $Config.$f = @($Config.$f | ForEach-Object { "$_".ToLower() })
 }
@@ -178,9 +177,22 @@ function Test-ReparseFree([string]$p) {
     return $true
 }
 
+function Get-PrivateDir {
+    # Admin+SYSTEM-only scratch dir. The install dir is Users:read, so the API-key header file
+    # and upload copies must never sit directly in $Root.
+    $d = Join-Path $Root '.private'
+    if (-not (Test-Path -LiteralPath $d)) {
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        & icacls.exe $d /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "could not lock $d (exit $LASTEXITCODE)" }
+    }
+    return $d
+}
+
 function Test-Motw([string]$p) {
     # mark-of-the-web: came from the internet (browser, mail, chat, most download managers)
-    [bool](Get-Item -LiteralPath $p -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue)
+    # try/catch: on a vanished drive (USB pulled) -Stream is not even bound and throws terminating
+    try { [bool](Get-Item -LiteralPath $p -Stream 'Zone.Identifier' -ErrorAction Stop) } catch { $false }
 }
 
 function Get-AllowList {
@@ -243,7 +255,10 @@ function Get-VtClass([string]$result) {
 function Test-HighSignal([string]$result) {
     # stealer/ransomware/backdoor/RAT/spyware family names: these quarantine even inside a
     # HackTool-majority verdict (a real KMS activator with a bundled stealer).
-    $toks = @($result.ToUpper() -split '[^A-Z0-9]+' | Where-Object { $_ })
+    $u = $result.ToUpper()
+    # same guard as Get-VtClass: "not-a-virus:Monitor.Win32.KeyLogger" is a nuisance label
+    if ($u.Contains('NOT-A-VIRUS') -or $u.Contains('NOTAVIRUS')) { return $false }
+    $toks = @($u -split '[^A-Z0-9]+' | Where-Object { $_ })
     foreach ($t in $Config.vt_high_signal_tokens) {
         foreach ($n in $toks) { if ($n -eq $t -or ($t.Length -ge 5 -and $n.Contains($t))) { return $true } }
     }
@@ -283,15 +298,17 @@ function Start-VtUpload([string]$path, [string]$sha256) {
         if ($size -gt 32MB) { Write-Log 'info' "vt upload skipped (over 32MB): $path"; return $null }
         while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Start-Sleep -Seconds 1 }
         # PS 5.1 native quoting cannot carry spaces/;/, through to curl -F (exit 26/56).
-        # Copy to a fixed safe name inside the admin-only dir when the real name is risky.
+        # Copy to a fixed safe name inside the admin-only .private\ dir when the real name is risky.
+        $priv = Get-PrivateDir
         $uploadPath = $path
         if ($path -match '[^A-Za-z0-9_.\\:\-]') {
-            $uploadPath = Join-Path $Root ('.upload-' + [guid]::NewGuid().ToString('N'))
+            $uploadPath = Join-Path $priv ('upload-' + [guid]::NewGuid().ToString('N'))
             Copy-Item -LiteralPath $path -Destination $uploadPath -Force
         }
         try {
-            # header from file inside the install dir: key never on the process command line
-            $hdrFile = Join-Path $Root ('.vt-header-' + [guid]::NewGuid().ToString('N'))
+            # header from a file in the admin-only .private\ dir: key never on the command line,
+            # never readable by unelevated processes
+            $hdrFile = Join-Path $priv ('vt-header-' + [guid]::NewGuid().ToString('N'))
             Set-Content -Path $hdrFile -Value "x-apikey: $($Config.vt_api_key)" -Encoding ASCII
             try {
                 $out = & "$env:SystemRoot\System32\curl.exe" -s -S -X POST `
@@ -346,12 +363,15 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
         $short = if ($leaf.Length -gt 80) { $leaf.Substring(0, 80) } else { $leaf }
         $dest = Join-Path $QuarDir ($sha256.Substring(0, 8) + '_' + $short + '.quarantined')
         Move-Item -LiteralPath $path -Destination $dest -Force
-        # verify we moved the file we judged (closes the detect->move swap window)
+        # verify we moved the file we judged. If it was swapped between scan and move, KEEP it in
+        # quarantine: moving it back into a user path from this elevated process could be redirected
+        # by a junction planted meanwhile (admin file overwrite). A file swapped mid-quarantine is
+        # suspicious anyway; the user can still release it with Restore.ps1.
         $moved = [string](Get-FileHash -LiteralPath $dest -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
         if ($moved -ne $sha256) {
-            Move-Item -LiteralPath $dest -Destination $path -Force -ErrorAction SilentlyContinue
-            Write-Log 'warn' "QUARANTINE ABORTED - file changed between scan and move, put back: $path" @{ verdict = 'quarantine-aborted'; sha256 = $sha256; movedSha = $moved; image = $image }
-            return $false
+            Write-Log 'warn' "file changed between scan and quarantine - kept in quarantine for review: $path" @{ verdict = 'quarantined-swapped'; sha256 = $sha256; movedSha = $moved; image = $image }
+            $reason = "$reason - FILE WAS SWAPPED during quarantine (scanned $sha256, moved $moved)"
+            $sha256 = $moved
         }
         # A same-volume move keeps the source DACL (user Full Control). /reset drops every ACE and
         # re-inherits from Quarantine\ (Admins+SYSTEM only via Setup). Separate calls: icacls rejects
@@ -415,20 +435,26 @@ function Get-VtAction($v) {
 
 function Get-VtScope([string]$path, [bool]$isPe) {
     # Which files are worth VT quota (free tier: 4/min, 500/day)? Returns 'vt' or a YARA-only reason.
-    #   downloaded (MOTW)                           -> vt   (what the user just fetched)
-    #   executable, validly signed, not downloaded  -> yara-only (app/Windows updates; keeps quota)
-    #   executable otherwise (cracks, sideload DLLs) -> vt
-    #   script in dev/app-update paths              -> yara-only (npm install = thousands of .js)
-    #   script anywhere else (Startup, Temp, ...)   -> vt
+    #   downloaded (MOTW)                                     -> vt (private hash lookup)
+    #   executable, validly signed, in an app-update folder   -> yara-only (Discord/Chrome/Teams updates)
+    #   executable otherwise - incl. SIGNED ones in Downloads, Desktop, Temp, USB, torrents
+    #     (no MOTW there; stolen code-signing certs are real)  -> vt
+    #   script in dev/app-update paths                        -> yara-only (npm install = thousands of .js)
+    #   script anywhere else (Startup, Temp, ...)             -> vt
     if (Test-Motw $path) { return 'vt' }
     $ext = [IO.Path]::GetExtension($path).ToLower()
+    $l = $path.ToLower()
     if ($isPe -or @($Config.executable_extensions) -contains $ext) {
-        $sig = $null
-        try { $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop } catch { }
-        if ($sig -and $sig.Status -eq 'Valid') { return "yara-only (signed: $($sig.SignerCertificate.Subject))" }
+        $inUpdateDir = $false
+        foreach ($s in $Config.vt_signed_skip_paths) { if ($l.Contains($s)) { $inUpdateDir = $true } }
+        if ($l.Contains('\appdata\local\temp\')) { $inUpdateDir = $false }
+        if ($inUpdateDir) {
+            $sig = $null
+            try { $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop } catch { }
+            if ($sig -and $sig.Status -eq 'Valid') { return "yara-only (signed app update: $($sig.SignerCertificate.Subject))" }
+        }
         return 'vt'
     }
-    $l = $path.ToLower()
     foreach ($s in $Config.vt_script_skip_paths) { if ($l.Contains($s)) { return "yara-only (script in $s)" } }
     return 'vt'
 }
@@ -437,8 +463,8 @@ function Get-VtScope([string]$path, [bool]$isPe) {
 function Set-CacheVerdict([string]$sha, [string]$verdict) {
     $script:State.cache[$sha] = $verdict
     if ($script:State.cache.Count -gt 1000) {
-        # ponytail: simple cap - drop non-malware verdicts on overflow; malware verdicts are kept so a
-        # later copy is still re-quarantined instantly. Upgrade to LRU if 1000 malware hashes ever matter.
+        # Known limit: simple cap - drop non-malware verdicts on overflow; malware verdicts are kept so
+        # a later copy is still re-quarantined instantly. Upgrade to LRU if 1000 malware hashes ever matter.
         $keep = @{}
         foreach ($k in $script:State.cache.Keys) { if ($script:State.cache[$k] -like '*-quarantined') { $keep[$k] = $script:State.cache[$k] } }
         $script:State.cache = $keep
@@ -447,7 +473,7 @@ function Set-CacheVerdict([string]$sha, [string]$verdict) {
 }
 
 function Add-Retry([string]$path, [string]$image, [int]$retries, [bool]$isPe) {
-    if ($retries -gt 3) { return }   # ponytail: 3 retries then give up; caller logs the give-up
+    if ($retries -gt 3) { return }   # Known limit: 3 retries then give up; caller logs the give-up
     $script:RetryQueue += @{ path = $path; image = $image; retries = $retries; isPe = $isPe; dueTicks = [datetime]::UtcNow.Ticks + 15 * $TicksPerSec }
 }
 
@@ -530,14 +556,15 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         $v = Get-VtVerdict $sha
         if ($v -eq 'NotFound') {
             $ext = [IO.Path]::GetExtension($path).ToLower()
-            # upload executables and anything downloaded; never upload the user's own local scripts (privacy)
-            if ($Config.upload_enabled -and (@($Config.upload_extensions) -contains $ext -or $isPe -or (Test-Motw $path))) {
+            # upload executables only. Scripts/.reg/.lnk - downloaded or not - get a private hash lookup
+            # but are never uploaded: a work script from Slack/email would become public on VT.
+            if ($Config.upload_enabled -and (@($Config.upload_extensions) -contains $ext -or $isPe)) {
                 $id = Start-VtUpload $path $sha
                 if ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
                 else { Write-Log 'info' "vt upload deferred (quota/offline): $path" @{ sha256 = $sha; image = $image }; Add-Deferred $path $image $isPe }
             } else {
                 Set-CacheVerdict $sha 'vt-unknown-hash'
-                Write-Log 'info' "vt unknown hash (not uploaded: local script): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
+                Write-Log 'info' "vt unknown hash (not uploaded: script/non-executable): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
             }
             return
         }
@@ -617,7 +644,10 @@ function Test-PendingReady($it) {
     if (-not (Test-Path -LiteralPath $it.path)) {
         $final = Get-FinalName $it.path
         if ($final -ne $it.path -and (Test-Path -LiteralPath $final)) {
-            $it.path = $final; $it.stable = 0; $it.len = -1        # renamed from setup.exe.!qB -> setup.exe
+            # renamed from setup.exe.!qB -> setup.exe. If Event 15/11 already queued the final name,
+            # drop this entry so the file is checked (and uploaded) once, not twice.
+            if ($script:Pending -and $script:Pending.ContainsKey($final.ToLower())) { return 'dup' }
+            $it.path = $final; $it.stable = 0; $it.len = -1
             return 'wait'
         }
         return 'gone'
@@ -729,7 +759,8 @@ while ($true) {
             $it = $script:Pending[$k]
             $state = Test-PendingReady $it
             $ageSec = ([datetime]::UtcNow.Ticks - [int64]$it.queuedTicks) / $TicksPerSec
-            # ponytail: 24 h ceiling for a file that never settles (e.g. a VM disk in use); checked as-is then
+            # Known limit: 24 h ceiling for a file that never settles (e.g. a VM disk in use); checked as-is then
+            if ($state -eq 'dup') { $script:Pending.Remove($k); continue }
             if ($state -ne 'wait' -or $ageSec -gt 86400) {
                 $script:Pending.Remove($k)
                 Process-File $it.path $it.image 0 ([bool]$it.isPe)

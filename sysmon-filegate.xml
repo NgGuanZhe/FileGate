@@ -42,7 +42,10 @@
         <TargetFilename condition="end with">.vhd</TargetFilename>
         <TargetFilename condition="end with">.vhdx</TargetFilename>
         <!-- download-manager temp names: written as setup.exe.!qB, then RENAMED (no Event 11 on
-             rename). The watcher tracks the temp name and follows it to the final name. -->
+             rename). The watcher tracks the temp name and follows it to the final name.
+             Browser temp names (.crdownload/.partial/.download) need no rule here: browsers write
+             mark-of-the-web on the final name (Event 15). They are still listed in the watcher's
+             incomplete_suffixes because Event 29 can fire on a PE while it has the temp name. -->
         <TargetFilename condition="end with">.!qB</TargetFilename>
         <TargetFilename condition="end with">.part</TargetFilename>
       </FileCreate>
