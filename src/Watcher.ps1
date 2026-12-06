@@ -28,7 +28,7 @@ $script:StatePath = Join-Path $Root 'state.json'
 $script:AllowPath = Join-Path $Root 'allowlist.json'
 $script:EventLog  = 'Microsoft-Windows-Sysmon/Operational'
 $script:SelfRoot  = $Root.ToLower() + '\'
-$script:SelfTestDir = $script:SelfRoot + 'selftest\'   # Setup's admin-only test drop: scanned like any file
+$script:SelfTestDir = $script:SelfRoot + 'selftest\'   # Setup's test drop (admin-writable, users read): scanned like any file
 $FileGateVersion  = '3.5'   # the one version string (Setup reads it from here for Settings -> Apps)
 $script:lastVt     = [datetime]::MinValue
 $script:Pending    = @{}   # lower-case path -> file waiting for stability
@@ -373,7 +373,13 @@ function Invoke-Yara([string]$path, [string]$bin) {
         return $null
     }
     # -a 30: per-scan timeout so a multi-GB .iso cannot hang the loop
-    $out = & (Join-Path $BinDir 'yara64.exe') '-C' '-a' '30' $bin $path 2>$null
+    try { $out = & (Join-Path $BinDir 'yara64.exe') '-C' '-a' '30' $bin $path 2>$null }
+    catch {
+        # yara64.exe missing/unlaunchable: same "unavailable" as a failed scan, so VT still runs
+        Write-Log 'warn' "yara could not start: $($_.Exception.Message)"
+        $script:yaraOk = $false
+        return $null
+    }
     if ($LASTEXITCODE -ne 0) {
         Write-Log 'warn' "yara scan failed (exit $LASTEXITCODE): $path - falling through to VT"
         $script:yaraOk = $false
@@ -440,7 +446,8 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
             quarantinedTime = (Get-Date).ToUniversalTime().ToString('o')
             quarantinedPath = $dest
             image           = $image
-        } | ConvertTo-Json | Set-Content -LiteralPath $sidecar -Encoding UTF8 -ErrorAction Stop
+        } | ConvertTo-Json | Set-Content -LiteralPath ($sidecar + '.tmp') -Encoding UTF8 -ErrorAction Stop
+        Move-Item -LiteralPath ($sidecar + '.tmp') -Destination $sidecar -Force -ErrorAction Stop
         } catch {
             Write-Log 'warn' "quarantine record write failed - will recreate: $sidecar ($($_.Exception.Message))"
             $script:needRepair = $true
@@ -467,13 +474,19 @@ function Repair-Quarantine {
     # Containment is complete only when every quarantined file is admin-owned with inherited
     # (admin-only) permissions AND has its record. Re-applied at startup and after any failure.
     $script:needRepair = $false
-    foreach ($q in @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -ErrorAction SilentlyContinue)) {
+    if (-not (Test-Path -LiteralPath $QuarDir)) { return }
+    # -Force: a moved file keeps its Hidden attribute and must not be skipped
+    try { $all = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -Force -ErrorAction Stop) }
+    catch { $script:needRepair = $true; Write-Log 'warn' "quarantine folder unreadable: $($_.Exception.Message)"; return }
+    foreach ($q in $all) {
         & "$env:SystemRoot\System32\icacls.exe" $q.FullName /reset 2>$null | Out-Null
         $ok = ($LASTEXITCODE -eq 0)
         & "$env:SystemRoot\System32\icacls.exe" $q.FullName /setowner '*S-1-5-32-544' 2>$null | Out-Null
         if (-not $ok -or $LASTEXITCODE -ne 0) { $script:needRepair = $true; Write-Log 'warn' "quarantine lock still failing: $($q.FullName)" }
         $sc = $q.FullName + '.json'
-        if (-not (Test-Path -LiteralPath $sc)) {
+        $good = $false
+        try { $good = [bool]((Get-Content -LiteralPath $sc -Raw -ErrorAction Stop | ConvertFrom-Json).sha256 -match '^[0-9a-f]{64}$') } catch { }
+        if (-not $good) {
             try {
                 @{
                     originalPath = ''; reason = 'record lost - recreated by FileGate'; image = ''
@@ -691,7 +704,7 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
                     if ($yara) { Set-CacheVerdict $sha 'vt-unknown-hash' }
                     Write-Log 'info' "vt unknown hash, too big to upload (YARA-only verdict): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
                 }
-                elseif ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
+                elseif ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; isPe = $isPe; yaraOk = [bool]$yara; rules = [string](Get-RulesStamp); addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
                 else { Write-Log 'info' "vt upload deferred (quota/offline): $path" @{ sha256 = $sha; image = $image }; Add-Deferred $path $image $isPe }
             } else {
                 $eligible = (@($Config.upload_extensions) -contains $ext -or $isPe)
@@ -749,12 +762,15 @@ function Poll-VtAnalyses {
                         try { $same = ([string](Get-FileHash -LiteralPath $p.path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower() -eq $p.sha256) } catch { }
                     }
                     if ($same -and $action -eq 'quarantine') {
-                        $ok = Invoke-Quarantine $p.path $p.sha256 "VT (post-upload): $($v.malicious) engines malicious ($($v.highSignal) stealer/RAT-class)" $p.image
-                        if ($ok) { Set-CacheVerdict $p.sha256 'vt-quarantined' }
+                        Set-CacheVerdict $p.sha256 'vt-quarantined'   # before the move: a failed move retries by hash
+                        $null = Invoke-Quarantine $p.path $p.sha256 "VT (post-upload): $($v.malicious) engines malicious ($($v.highSignal) stealer/RAT-class)" $p.image ([bool]$p.isPe)
                     } else {
                         $note = if ($same) { '' } else { ' (file gone or replaced - verdict cached for future copies)' }
                         Write-Log 'info' "vt post-upload $action (mal=$($v.malicious)): $($p.path)$note" @{ verdict = $action; sha256 = $p.sha256; vt = $v.malicious; image = $p.image }
-                        Set-CacheVerdict $p.sha256 "vt-$(if ($action -eq 'quarantine') { 'quarantined' } else { $action })"
+                        # malware always cached; clean/log-only only if YARA also completed under today's rules
+                        # (older saved entries lack the fields -> treated as unverified)
+                        if ($action -eq 'quarantine') { Set-CacheVerdict $p.sha256 'vt-quarantined' }
+                        elseif ($p.yaraOk -eq $true -and [string]$p.rules -eq [string](Get-RulesStamp)) { Set-CacheVerdict $p.sha256 "vt-$action" }
                     }
                 } elseif ($ageSec -gt 3600) {
                     Write-Log 'warn' "vt analysis verdict unobtainable after 1h: $($p.sha256)"
@@ -788,7 +804,7 @@ function Write-Status {
             try { $script:rtp = [bool](Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled } catch { }
             $script:rtpTicks = $now.Ticks
         }
-        $q = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -ErrorAction SilentlyContinue | ForEach-Object {
+        $q = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
             $m = $null
             try { $m = Get-Content -LiteralPath ($_.FullName + '.json') -Raw | ConvertFrom-Json } catch { }
             [ordered]@{

@@ -347,7 +347,7 @@ if (-not $UpdateRules) {
     # ---------------------------------------------------------------- self-test (unique every run)
     Start-Sleep -Seconds 10   # let the watcher boot and set its bookmark first
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'
-    # admin-only folder inside the install dir (the watcher scans it like any other place): an
+    # admin-WRITABLE folder inside the install dir (users can read; the watcher scans it): an
     # elevated write into a user folder like Downloads could be redirected by a planted link
     $testPath = Join-Path $Root "selftest\filegate-selftest-$stamp.ps1"
     # marker split in two so Setup.ps1 itself never matches the self-test YARA rule (the repo is scanned too)
@@ -358,11 +358,14 @@ if (-not $UpdateRules) {
     $passed = $false
     for ($i = 0; $i -lt 45 -and -not $passed; $i++) {
         Start-Sleep -Seconds 2
-        $qf = @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter "*filegate-selftest-$stamp*.quarantined" -ErrorAction SilentlyContinue)
+        $qf = @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter "*filegate-selftest-$stamp*.quarantined" -File -Force -ErrorAction SilentlyContinue)
         # complete containment: moved, recorded (sidecar) and admin-owned
         $passed = (-not (Test-Path -LiteralPath $testPath)) -and $qf.Count -eq 1 -and
                   (Test-Path -LiteralPath ($qf[0].FullName + '.json')) -and
-                  ((Get-Acl -LiteralPath $qf[0].FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544')
+                  ((Get-Acl -LiteralPath $qf[0].FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') -and
+                  # locked = no access rule for anyone but Administrators / SYSTEM
+                  @((Get-Acl -LiteralPath $qf[0].FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                    Where-Object { $_.IdentityReference.Value -notin 'S-1-5-32-544', 'S-1-5-18' }).Count -eq 0
     }
     if ($passed) {
         Write-Host 'SELF-TEST PASSED: Sysmon saw the file, YARA flagged it, and it was quarantined, locked and recorded.' -ForegroundColor Green

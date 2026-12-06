@@ -37,12 +37,12 @@ $RestoreDir = Join-Path $Root 'Restored'
 if ($Id) {
     # the app passes only the hex id shown in its list - never a filename (no quoting/injection)
     if ($Id -notmatch '^[0-9a-f]{16}$') { Write-Host "Bad id: $Id" -ForegroundColor Red; exit 1 }
-    $m = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -ErrorAction SilentlyContinue | Where-Object { (Get-QuarId $_.Name) -eq $Id })
+    $m = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -Force -ErrorAction SilentlyContinue | Where-Object { (Get-QuarId $_.Name) -eq $Id })
     if ($m.Count -ne 1) { Write-Host "Expected one quarantined file for id $Id, found $($m.Count)" -ForegroundColor Red; exit 1 }
     $File = $m[0].FullName
 }
 if (-not $File) {
-    $items = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    $items = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
     if ($items.Count -eq 0) { Write-Host 'Quarantine is empty - nothing to restore.'; exit 0 }
     for ($i = 0; $i -lt $items.Count; $i++) {
         $reason = ''
