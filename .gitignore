@@ -11,3 +11,5 @@ Restored/
 watcher.lock
 state.json.bad
 .private/
+tests/
+.claude/
