@@ -13,6 +13,9 @@
 
 #Requires -Version 5.1
 param([string]$File)
+# Elevated: never auto-load modules from user-writable dirs. PS puts Documents\WindowsPowerShell\Modules
+# FIRST in PSModulePath, so a planted module named like ConfigDefender would run as admin.
+$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
 
 $ErrorActionPreference = 'Stop'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -76,7 +79,7 @@ if (Test-Path -LiteralPath $dest) {
 }
 Move-Item -LiteralPath $File -Destination $dest
 # drop the quarantine lock: re-inherit Restored\'s ACL (Admins+SYSTEM full, you read+execute)
-& icacls.exe $dest /reset | Out-Null
+& "$env:SystemRoot\System32\icacls.exe" $dest /reset | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "WARN: could not reset permissions on the released file (exit $LASTEXITCODE)." -ForegroundColor Yellow }
 Remove-Item -LiteralPath $sidecar -Force -ErrorAction SilentlyContinue
 

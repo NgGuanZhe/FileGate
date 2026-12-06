@@ -2,7 +2,7 @@
 # Run from an ELEVATED PowerShell, in the cloned repo:
 #   cd C:\Tools\FileGate ; .\Setup.ps1
 # Update YARA rules only (monthly):
-#   .\Setup.ps1 -UpdateRules
+#   & "$env:ProgramFiles\FileGate\Setup.ps1" -UpdateRules   (the installed copy, not the clone)
 # Requires: Windows 10 or 11 (Home or Pro), PowerShell 5.1+, internet.
 #
 # The repo is SOURCE only. Setup INSTALLS to C:\Program Files\FileGate, which Windows already
@@ -16,6 +16,9 @@
 
 #Requires -Version 5.1
 param([switch]$UpdateRules)
+# Elevated: never auto-load modules from user-writable dirs. PS puts Documents\WindowsPowerShell\Modules
+# FIRST in PSModulePath, so a planted module named like ConfigDefender would run as admin.
+$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # stock Win10 PS 5.1 defaults below GitHub's minimum
@@ -66,7 +69,9 @@ if (-not $UpdateRules) {
     }
     # copy the program files from the repo (refreshed on every Setup run)
     if ($Src -ne $Root) {
-        foreach ($f in @('Watcher.ps1', 'Restore.ps1', 'sysmon-filegate.xml', 'config.example.json', 'rules\local-test.yar')) {
+        # Setup.ps1 too: the monthly elevated -UpdateRules then runs from the protected copy, not the
+        # user-writable clone (anything unelevated can edit C:\Tools\FileGate)
+        foreach ($f in @('Setup.ps1', 'Watcher.ps1', 'Restore.ps1', 'sysmon-filegate.xml', 'config.example.json', 'rules\local-test.yar')) {
             Copy-Item -LiteralPath (Join-Path $Src $f) -Destination (Join-Path $Root $f) -Force
         }
         Write-Host "Program files copied to $Root." -ForegroundColor Green
@@ -83,13 +88,13 @@ if (-not $UpdateRules) {
     # Logs\), owned by Administrators. Secrets and malware get no user access at all:
     #   config.json (VT API key), Quarantine\ (the files FileGate judged malicious),
     #   .private\ (download staging, VT upload copies and the API-key header file).
-    & icacls.exe $Root /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    & "$env:SystemRoot\System32\icacls.exe" $Root /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not set ACLs on $Root (exit $LASTEXITCODE)" }
-    & icacls.exe $Root /setowner '*S-1-5-32-544' /T /C | Out-Null
+    & "$env:SystemRoot\System32\icacls.exe" $Root /setowner '*S-1-5-32-544' /T /C | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not set owner on $Root tree (exit $LASTEXITCODE)" }
     foreach ($p in @((Join-Path $Root 'config.json'), (Join-Path $Root 'Quarantine'), (Join-Path $Root '.private'))) {
         $inh = if (Test-Path $p -PathType Container) { '(OI)(CI)' } else { '' }
-        & icacls.exe $p /inheritance:r /grant "*S-1-5-32-544:${inh}F" /grant "*S-1-5-18:${inh}F" | Out-Null
+        & "$env:SystemRoot\System32\icacls.exe" $p /inheritance:r /grant "*S-1-5-32-544:${inh}F" /grant "*S-1-5-18:${inh}F" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "could not lock $p (exit $LASTEXITCODE)" }
     }
     Write-Host 'ACLs set: users read-only; config.json, Quarantine, .private admin-only; owner Administrators.' -ForegroundColor Green
@@ -146,9 +151,10 @@ if (-not $UpdateRules) {
             $zip = Join-Path $stage 'dl.zip'
             # pinned release tag + pinned asset ('latest' + a versioned filename would 404 later)
             Get-FileFromWeb 'https://github.com/virustotal/yara/releases/download/v4.6.0/yara-4.6.0-2443-win64.zip' $zip
+            # pinned: SHA-256 GitHub publishes for this release asset (api.github.com .../releases/tags/v4.6.0)
             $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-            Write-Host "  zip sha256: $hash"
-            Write-Host "  (verify against https://github.com/virustotal/yara/releases/tag/v4.6.0)"
+            if ($hash -ne '5E7124F173ED442458429AC0F79A4DB2C024CC183C595737D477A7575D81E6DC') { throw "YARA zip hash mismatch ($hash) - refusing to install" }
+            Write-Host '  zip sha256 matches the pinned release hash.' -ForegroundColor Green
             Expand-Archive $zip (Join-Path $stage 'x') -Force
             foreach ($n in @('yara64.exe', 'yarac64.exe')) {
                 $f = Get-ChildItem (Join-Path $stage 'x') -Recurse -Filter $n | Select-Object -First 1
@@ -236,7 +242,7 @@ if (-not $UpdateRules) {
 
 # ---------------------------------------------------------------- scheduled task
 if (-not $UpdateRules) {
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
         -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Root\Watcher.ps1`""
     # ExecutionTimeLimit 0 = no 72h default kill: the watcher is meant to run until logoff
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
@@ -277,3 +283,4 @@ if (-not $UpdateRules) {
 Write-Host ''
 Write-Host "Setup complete. Installed to $Root. Logs: $Root\Logs\filegate-YYYYMMDD.jsonl" -ForegroundColor Cyan
 if ($UpdateRules) { Write-Host 'Rules updated. No restart needed - the watcher loads core.bin per scan.' }
+else { Write-Host "Monthly rule update (elevated):  & `"$Root\Setup.ps1`" -UpdateRules" -ForegroundColor Cyan }

@@ -77,7 +77,8 @@ cd C:\Tools\FileGate
 The clone is just the **source**. Setup installs the program to
 `C:\Program Files\FileGate` — a location Windows already protects, so unelevated malware
 cannot rewrite, rename or replace the watcher that runs elevated. To update FileGate later:
-`git pull` in the clone, then re-run `.\Setup.ps1`.
+`git pull` in the clone, check `git status` shows no local changes you didn't make, then re-run
+`.\Setup.ps1`.
 
 That is the whole install. Setup downloads everything else at install time (Sysmon with
 our config, official YARA binaries, the weekly YARA Forge core pack), compiles the rule
@@ -103,7 +104,7 @@ installed, Defender sits passive. When the subscription lapses:
 | How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |
 | Something got quarantined. Now what? | From an elevated PowerShell: `& "$env:ProgramFiles\FileGate\Restore.ps1"` — it lists quarantined files with the reason; pick a number. The file is unlocked into `C:\Program Files\FileGate\Restored\`; then, from a **normal** window or File Explorer, copy it wherever you want (the script prints where it came from). Its hash is allowlisted, so FileGate won't quarantine your copy again. The admin step never writes outside the FileGate folder, so a junction planted in a user folder can't redirect it. |
 | False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, `Restore.ps1` puts it back. |
-| Keeping rules current | Monthly, in the clone: `.\Setup.ps1 -UpdateRules` (re-downloads the YARA Forge core pack + recompiles). |
+| Keeping rules current | Monthly, elevated: `& "$env:ProgramFiles\FileGate\Setup.ps1" -UpdateRules` (re-downloads the YARA Forge core pack + recompiles). Use the installed copy, not the clone: anything on your account can edit `C:\Tools\FileGate`. |
 | Did anything happen today? | `Get-Content "$env:ProgramFiles\FileGate\Logs\filegate-<today>.jsonl"` — every decision is one line (no admin needed to read logs). |
 
 ## Uninstall
@@ -144,6 +145,11 @@ mechanisms. Planned after the core gate has run stable.
   paths that pass through a junction/symlink and re-hashes the moved file; a file swapped
   after detection stays in quarantine, flagged, and is never moved back by the elevated watcher. If you'd rather Defender delete
   quarantined files, remove the exclusion.
+- The elevated scripts reset `PSModulePath` to the Windows/Program Files module folders before
+  doing anything (PowerShell otherwise loads modules from your Documents folder first, so a planted
+  module would run as admin), and call `icacls`/`powershell` by full path. VT uploads use a private
+  copy that must hash-match the judged file, so a folder swapped for a junction can't make the
+  watcher publish an admin-only file. The YARA download is pinned to its published SHA-256.
 - Quarantine is *move + strip inheritance + admins-only* — not encryption. An
   administrator can restore anything (via `Restore.ps1`); that's the point.
 - Sysmon runs as a boot-start kernel driver — standard Microsoft Sysinternals

@@ -12,6 +12,9 @@
 # RTP check, short quarantine names, admin-only .private\ for the API key and upload copies.
 
 #Requires -Version 5.1
+# Elevated: never auto-load modules from user-writable dirs. PS puts Documents\WindowsPowerShell\Modules
+# FIRST in PSModulePath, so a planted module named like ConfigDefender would run as admin.
+$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
 $ErrorActionPreference = 'Continue'
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -163,12 +166,14 @@ function Test-WriterFree([string]$p) {
 }
 
 function Test-ReparseFree([string]$p) {
-    # $true when neither the file nor any parent directory is a reparse point (junction/symlink).
+    # $true when neither the file nor any parent directory is a junction / symlink / mount point.
+    # Only these REDIRECT a path. OneDrive folders and files are reparse points too (cloud-file tag)
+    # but don't redirect - rejecting every ReparsePoint would refuse to quarantine anything in OneDrive.
     $cur = $p
     while ($cur) {
         try {
             $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            if ($item.LinkType -eq 'Junction' -or $item.LinkType -eq 'SymbolicLink') { return $false }
         } catch { return $false }
         $parent = Split-Path -Parent $cur
         if (-not $parent -or $parent -eq $cur) { break }
@@ -183,7 +188,7 @@ function Get-PrivateDir {
     $d = Join-Path $Root '.private'
     if (-not (Test-Path -LiteralPath $d)) {
         New-Item -ItemType Directory -Path $d -Force | Out-Null
-        & icacls.exe $d /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' 2>$null | Out-Null
+        & "$env:SystemRoot\System32\icacls.exe" $d /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "could not lock $d (exit $LASTEXITCODE)" }
     }
     return $d
@@ -297,15 +302,18 @@ function Start-VtUpload([string]$path, [string]$sha256) {
         $size = (Get-Item -LiteralPath $path -ErrorAction Stop).Length
         if ($size -gt 32MB) { Write-Log 'info' "vt upload skipped (over 32MB): $path"; return $null }
         while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Start-Sleep -Seconds 1 }
-        # PS 5.1 native quoting cannot carry spaces/;/, through to curl -F (exit 26/56).
-        # Copy to a fixed safe name inside the admin-only .private\ dir when the real name is risky.
+        # ALWAYS upload a private copy, and only if it is byte-identical to the file we judged:
+        # this elevated process must not read a user path that a junction may now redirect to an
+        # admin-only file (it would be published on VT). Fixed name also avoids PS 5.1 -> curl -F
+        # quoting failures on spaces/;/, in names.
+        if (-not (Test-ReparseFree $path)) { Write-Log 'warn' "vt upload refused - path now goes through a link: $path"; return $null }
         $priv = Get-PrivateDir
-        $uploadPath = $path
-        if ($path -match '[^A-Za-z0-9_.\\:\-]') {
-            $uploadPath = Join-Path $priv ('upload-' + [guid]::NewGuid().ToString('N'))
-            Copy-Item -LiteralPath $path -Destination $uploadPath -Force
-        }
+        $uploadPath = Join-Path $priv ('upload-' + [guid]::NewGuid().ToString('N'))
+        Copy-Item -LiteralPath $path -Destination $uploadPath -Force
         try {
+            if ([string](Get-FileHash -LiteralPath $uploadPath -Algorithm SHA256).Hash.ToLower() -ne $sha256) {
+                Write-Log 'warn' "vt upload refused - file changed since it was hashed: $path"; return $null
+            }
             # header from a file in the admin-only .private\ dir: key never on the command line,
             # never readable by unelevated processes
             $hdrFile = Join-Path $priv ('vt-header-' + [guid]::NewGuid().ToString('N'))
@@ -315,9 +323,7 @@ function Start-VtUpload([string]$path, [string]$sha256) {
                     -H "@$hdrFile" `
                     -F "file=@$uploadPath" 'https://www.virustotal.com/api/v3/files' 2>$null
             } finally { Remove-Item -LiteralPath $hdrFile -Force -ErrorAction SilentlyContinue }
-        } finally {
-            if ($uploadPath -ne $path) { Remove-Item -LiteralPath $uploadPath -Force -ErrorAction SilentlyContinue }
-        }
+        } finally { Remove-Item -LiteralPath $uploadPath -Force -ErrorAction SilentlyContinue }
         $script:vtCount++; $script:lastVt = Get-Date
         $resp = $out | ConvertFrom-Json
         if ($resp.data.id) {
@@ -376,9 +382,9 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
         # A same-volume move keeps the source DACL (user Full Control). /reset drops every ACE and
         # re-inherits from Quarantine\ (Admins+SYSTEM only via Setup). Separate calls: icacls rejects
         # /setowner combined with other operations (exit 87).
-        & icacls.exe $dest /reset 2>$null | Out-Null
+        & "$env:SystemRoot\System32\icacls.exe" $dest /reset 2>$null | Out-Null
         $aclOk = ($LASTEXITCODE -eq 0)
-        & icacls.exe $dest /setowner '*S-1-5-32-544' 2>$null | Out-Null
+        & "$env:SystemRoot\System32\icacls.exe" $dest /setowner '*S-1-5-32-544' 2>$null | Out-Null
         $aclOk = $aclOk -and ($LASTEXITCODE -eq 0)
         if (-not $aclOk) {
             Write-Log 'warn' "QUARANTINE ACL FAILED - file moved but may still be user-accessible: $dest" @{ verdict = 'quarantined-acl-failed'; sha256 = $sha256 }
@@ -490,6 +496,13 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
     try {
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Log 'info' "vanished before processing (likely Defender): $path" @{ verdict = 'vanished'; image = $image }
+            return
+        }
+        if (-not (Test-ReparseFree $path)) {
+            # created in a normal folder, then the folder was swapped for a junction: whatever we'd read
+            # now is somewhere else (possibly an admin-only file). Suspicious in itself - alert.
+            Write-Log 'warn' "path now goes through a junction/symlink - not read: $path" @{ verdict = 'reparse-refused'; image = $image }
+            Send-Toast 'FileGate: suspicious folder swap' "$(Split-Path $path -Leaf) - its folder became a link after creation; see logs"
             return
         }
         $sha = $null
@@ -656,6 +669,12 @@ function Test-PendingReady($it) {
     if (-not $cur) { return 'gone' }
     if ([int64]$cur.Length -ne [int64]$it.len -or $cur.LastWriteTimeUtc.Ticks -ne [int64]$it.writeTicks) {
         $it.len = [int64]$cur.Length; $it.writeTicks = $cur.LastWriteTimeUtc.Ticks; $it.stable = 0
+        # changing with NO writer holding it (e.g. something re-stamping the write time to dodge the
+        # gate): check it now anyway after 10 min, and keep waiting for it to settle as well
+        if ($it.len -ge 0 -and (Test-WriterFree $it.path)) {
+            $it.churn = [int]$it.churn + 1
+            if ($it.churn * $Config.poll_seconds -ge 600) { $it.churn = 0; return 'churn' }
+        } else { $it.churn = 0 }
         return 'wait'
     }
     if (-not (Test-WriterFree $it.path)) { $it.stable = 0; return 'wait' }
@@ -761,6 +780,10 @@ while ($true) {
             $ageSec = ([datetime]::UtcNow.Ticks - [int64]$it.queuedTicks) / $TicksPerSec
             # Known limit: 24 h ceiling for a file that never settles (e.g. a VM disk in use); checked as-is then
             if ($state -eq 'dup') { $script:Pending.Remove($k); continue }
+            if ($state -eq 'churn') {
+                Write-Log 'warn' "file keeps changing with no writer for 10 min - checking now: $($it.path)" @{ image = $it.image }
+                Process-File $it.path $it.image 0 ([bool]$it.isPe); continue
+            }
             if ($state -ne 'wait' -or $ageSec -gt 86400) {
                 $script:Pending.Remove($k)
                 Process-File $it.path $it.image 0 ([bool]$it.isPe)
