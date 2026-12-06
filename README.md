@@ -153,6 +153,23 @@ The app only reads; closing it doesn't stop protection (the watcher runs in the 
 | Did anything happen today? | The app's **Activity** tab. Raw log: `$env:ProgramFiles\FileGate\Logs\filegate-<today>.jsonl` — one line per decision (no admin needed to read). |
 | Updating FileGate | `git pull` in the clone, then double-click `Install.cmd` again (your `config.json` is kept). |
 
+## Excluding folders (VMs, dev projects)
+
+FileGate checks every new executable/script, so folders that churn out builds or hold VM disks and
+lab tools can be skipped. In an **admin** Notepad, edit `C:\Program Files\FileGate\config.json`:
+
+```json
+"exclude_paths": ["C:\\VMs\\", "D:\\Projects\\"],
+```
+
+- Backslashes are **doubled** inside JSON. Use whole folders: a drive root (`C:\`) or a whole user
+  folder (`C:\Users\you\`) is refused, and the watcher won't start (red banner) until it's fixed.
+- Sign out and back in (or restart) to apply. The log records the active list at startup.
+- An excluded folder is a **blind spot**: anything placed there is never checked. Keep the list
+  short, and never exclude Downloads, Desktop or Temp.
+- This is FileGate only. Defender has its own list (Windows Security → Virus & threat protection →
+  Manage settings → Exclusions) - keep that one even narrower.
+
 ## Uninstall
 
 **Settings → Apps → FileGate → Uninstall** (removes Sysmon, the task, the Defender exclusion, the

@@ -1,6 +1,7 @@
 {
   "vt_api_key": "",
   "poll_seconds": 3,
+  "exclude_paths": [],
   "vt_daily_cap": 450,
   "vt_min_interval_sec": 16,
   "upload_enabled": false,

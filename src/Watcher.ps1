@@ -56,6 +56,15 @@ else {
     if ($null -ne $Config.upload_enabled -and $Config.upload_enabled -isnot [bool]) {
         $bad += "upload_enabled must be true or false without quotes (got '$($Config.upload_enabled)')"
     }
+    # your own skip list (VM folders, dev projects): whole folders FileGate never checks.
+    # Absolute folders only, and never a drive root or a whole user profile (that would blind it).
+    $Config | Add-Member -NotePropertyName exclude_paths -NotePropertyValue @(@($Config.exclude_paths) | Where-Object { $_ } | ForEach-Object {
+        $e = "$_".Trim().ToLower().Replace('/', '\'); if (-not $e.EndsWith('\')) { $e += '\' }; $e }) -Force
+    foreach ($e in $Config.exclude_paths) {
+        if ($e -notmatch '^[a-z]:\\[^\\]+' -or $e.Contains('\..\') -or $e -match '^[a-z]:\\users\\([^\\]+\\)?$') {
+            $bad += "exclude_paths: '$e' is not allowed (use a specific folder like C:\\VMs\\ - not a drive root or a whole user folder)"
+        }
+    }
     if ($Config.vt_api_key) {
         $Config.vt_api_key = "$($Config.vt_api_key)".Trim()
         if ($Config.vt_api_key -notmatch '^[A-Za-z0-9]{20,}[A-Za-z0-9_-]*$') { $bad += 'vt_api_key malformed' }
@@ -88,6 +97,12 @@ foreach ($f in 'gated_extensions', 'executable_extensions', 'upload_extensions',
 }
 
 # ---------------------------------------------------------------- helpers
+function Test-Excluded([string]$p) {
+    $l = $p.ToLower()
+    foreach ($e in $Config.exclude_paths) { if ($l.StartsWith($e)) { return $true } }
+    return $false
+}
+
 function Write-Log([string]$level, [string]$msg, $extra = $null) {
     try {
         if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
@@ -941,6 +956,7 @@ if (-not $script:State) {
 }
 
 Write-Log 'info' "watcher started (rev $FileGateVersion)"
+if (@($Config.exclude_paths).Count) { Write-Log 'info' ("excluded folders (never checked): " + ($Config.exclude_paths -join ', ')) }
 Repair-Quarantine
 # YARA health starts unverified: one harmless probe so the dashboard reflects a real scan
 try { if (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) { $null = Invoke-Yara "$env:SystemRoot\win.ini" (Join-Path $RulesDir 'core.bin') } } catch { $script:yaraOk = $false }
@@ -970,6 +986,7 @@ while ($true) {
                 if (-not $path) { continue }
                 $path = Get-BasePath $path                 # strip ":Zone.Identifier"
                 if ($path.ToLower().StartsWith($SelfRoot) -and -not $path.ToLower().StartsWith($SelfTestDir)) { continue }   # our own files
+                if (Test-Excluded $path) { continue }                     # your exclude_paths
                 $isPe = ($ev.Id -eq 29)                    # Sysmon saw a PE header: gate regardless of extension
                 $ext = [IO.Path]::GetExtension((Get-FinalName $path)).ToLower()
                 if (-not $isPe -and @($Config.gated_extensions) -notcontains $ext) { continue }
