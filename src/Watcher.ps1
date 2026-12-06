@@ -575,8 +575,8 @@ function Get-RulesStamp {
     try { return (Get-Item -LiteralPath (Join-Path $RulesDir 'core.bin') -ErrorAction Stop).LastWriteTimeUtc.Ticks } catch { return 0 }
 }
 
-function Set-CacheVerdict([string]$sha, [string]$verdict) {
-    $script:State.cache[$sha] = $verdict + '|' + (Get-Date -Format 'yyyyMMdd') + '|' + (Get-RulesStamp)
+function Set-CacheVerdict([string]$sha, [string]$verdict, [string]$rulesStamp = (Get-RulesStamp)) {
+    $script:State.cache[$sha] = $verdict + '|' + (Get-Date -Format 'yyyyMMdd') + '|' + $rulesStamp
     if ($script:State.cache.Count -gt 1000) {
         # Known limit: simple cap - drop non-malware verdicts on overflow; malware verdicts are kept so
         # a later copy is still re-quarantined instantly. Upgrade to LRU if 1000 malware hashes ever matter.
@@ -655,6 +655,8 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         }
 
         # --- YARA layer (local, free). $null = engine unavailable/failed -> fall through to VT, never "clean"
+        # Record the generation before the scan. VT can finish after an administrator updates the rules.
+        $scanRules = [string](Get-RulesStamp)
         $yara = Invoke-Yara $path (Join-Path $RulesDir 'core.bin')
         $hold.Dispose()   # verdict bytes fixed; the move below needs the file free
         $soft = @()
@@ -675,20 +677,21 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         } elseif (-not $Config.vt_api_key) {
             # YARA unavailable AND no VT: no verdict - log, do NOT cache
             Write-Log 'warn' "unchecked (yara unavailable, no vt key): $path" @{ verdict = 'unchecked'; sha256 = $sha; image = $image }
+            Add-Deferred $path $image $isPe
             return
         }
 
         # --- VirusTotal layer (only for files in VT scope; YARA ran and was clean, or YARA failed)
         $scope = if ($Config.vt_api_key) { Get-VtScope $path $isPe } else { 'yara-only (no vt key)' }
         if ($scope -ne 'vt') {
-            if ($soft.Count -gt 0) { Set-CacheVerdict $sha 'yara-logonly'; return }
+            if ($soft.Count -gt 0) { Set-CacheVerdict $sha 'yara-logonly' $scanRules; return }
             if (-not $yara) {
                 # YARA failed and VT not in scope: no verdict - do NOT cache, retry later
                 Write-Log 'warn' "unchecked (yara failed, $scope): $path" @{ verdict = 'unchecked'; sha256 = $sha; image = $image }
                 Add-Deferred $path $image $isPe
                 return
             }
-            Set-CacheVerdict $sha 'yara-only-clean'
+            Set-CacheVerdict $sha 'yara-only-clean' $scanRules
             Write-Log 'info' "yara clean, $scope : $path" @{ verdict = 'clean'; sha256 = $sha; image = $image }
             return
         }
@@ -701,14 +704,14 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
                 $id = Start-VtUpload $path $sha
                 if ($id -eq 'too-big') {
                     # permanent: retrying would only burn a VT lookup every 10 min for 3 days
-                    if ($yara) { Set-CacheVerdict $sha 'vt-unknown-hash' }
+                    if ($yara) { Set-CacheVerdict $sha 'vt-unknown-hash' $scanRules }
                     Write-Log 'info' "vt unknown hash, too big to upload (YARA-only verdict): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
                 }
-                elseif ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; isPe = $isPe; yaraOk = [bool]$yara; rules = [string](Get-RulesStamp); addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
+                elseif ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; isPe = $isPe; yaraOk = [bool]$yara; rules = $scanRules; addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
                 else { Write-Log 'info' "vt upload deferred (quota/offline): $path" @{ sha256 = $sha; image = $image }; Add-Deferred $path $image $isPe }
             } else {
                 $eligible = (@($Config.upload_extensions) -contains $ext -or $isPe)
-                if ($yara) { Set-CacheVerdict $sha $(if ($eligible) { 'vt-unknown-upload-off' } else { 'vt-unknown-hash' }) }
+                if ($yara) { Set-CacheVerdict $sha $(if ($eligible) { 'vt-unknown-upload-off' } else { 'vt-unknown-hash' }) $scanRules }
                 Write-Log 'info' "vt unknown hash (not uploaded: $(if ($eligible) { 'uploads off' } else { 'script/non-executable' })): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
             }
             return
@@ -723,10 +726,10 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             if ($action -eq 'logonly') {
                 Write-Log 'info' "vt nuisance-class only (mal=$($v.malicious)): $path" @{ verdict = 'logged'; sha256 = $sha; vt = $v.malicious; classes = $v.classes; image = $image }
                 # YARA failed this time -> not a complete check: don't cache, the next sighting runs YARA again
-                if ($yara) { Set-CacheVerdict $sha 'vt-logonly' }
+                if ($yara) { Set-CacheVerdict $sha 'vt-logonly' $scanRules }
                 return
             }
-            if ($yara) { Set-CacheVerdict $sha 'vt-clean' }
+            if ($yara) { Set-CacheVerdict $sha 'vt-clean' $scanRules }
             Write-Log 'info' "clean (vt malicious=$($v.malicious)): $path" @{ verdict = 'clean'; sha256 = $sha; image = $image }
             return
         }
@@ -770,7 +773,7 @@ function Poll-VtAnalyses {
                         # malware always cached; clean/log-only only if YARA also completed under today's rules
                         # (older saved entries lack the fields -> treated as unverified)
                         if ($action -eq 'quarantine') { Set-CacheVerdict $p.sha256 'vt-quarantined' }
-                        elseif ($p.yaraOk -eq $true -and [string]$p.rules -eq [string](Get-RulesStamp)) { Set-CacheVerdict $p.sha256 "vt-$action" }
+                        elseif ($p.yaraOk -eq $true -and [string]$p.rules -eq [string](Get-RulesStamp)) { Set-CacheVerdict $p.sha256 "vt-$action" $p.rules }
                     }
                 } elseif ($ageSec -gt 3600) {
                     Write-Log 'warn' "vt analysis verdict unobtainable after 1h: $($p.sha256)"
