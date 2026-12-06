@@ -1,0 +1,5 @@
+*.ps1 text eol=crlf
+*.xml text eol=crlf
+*.json text eol=crlf
+*.md text eol=crlf
+*.yar text eol=crlf

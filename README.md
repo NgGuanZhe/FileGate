@@ -1,0 +1,121 @@
+# FileGate
+
+A whole-computer gate for new risky files on Windows. When any executable-type file is
+created anywhere on the machine — Downloads, Desktop, a USB stick, a quiet drop in
+ProgramData — FileGate checks it automatically:
+
+1. **YARA locally** (free, instant, private) against the [YARA Forge](https://github.com/YARAHQ/yara-forge)
+   community rule packs — known malware families get quarantined immediately.
+2. **VirusTotal cloud** (hash lookup, private; unknown executables uploaded) — if 3+
+   engines flag it *and* they mostly call it actual malware (Trojan/Stealer/Backdoor...),
+   it gets quarantined.
+
+**Quarantined** = moved to `Quarantine\`, locked to admins-only, renamed so it can't be
+double-clicked, toast notification shown, Defender quick-scan nudged on the source
+folder. Every log line includes the one-liner to restore a file if you disagree.
+
+Cracked-software policy: detections that are mostly *HackTool/PUP-class* (KMS activators,
+keygens) are **logged, not quarantined** — AV vendors flag those even when they're
+harmless, and the classification names tell them apart from actual malware.
+
+Layered on top of, not instead of: **keep your real-time antivirus on.** FileGate is the
+second gate, not the first.
+
+## How it works
+
+```
+Sysmon driver (Microsoft, kernel-level)
+   └─ logs ONLY file-create events (11 + 15) for risky extensions, everywhere,
+      including USB. ~zero CPU: filtering happens in the kernel.
+Watcher.ps1 (PowerShell, starts at logon, ~5 s poll)
+   ├─ tails the Sysmon event log (catches up after sleep/restart - 64 MB buffer)
+   ├─ waits for files to finish writing (torrent mid-downloads are safe)
+   ├─ YARA scan  → malware-family hit?  → QUARANTINE
+   ├─ VT lookup  → 3+ engines + malware-class names? → QUARANTINE
+   │              mostly HackTool/PUP names? → log only
+   └─ unknown executable → uploaded to VT → verdict later → maybe QUARANTINE
+```
+
+- Whole-computer coverage, all filesystems (Event 11) **plus** browser downloads, which
+  arrive as temp-then-rename (Event 15 fires on the final path with the mark-of-the-web).
+- Process attribution: the log records which program created every file.
+- VirusTotal free-tier respected: 4 requests/min, 450/day cap, uploads only for
+  executable extensions ≤32 MB. No key = YARA-only mode (still useful).
+- Privacy: hash lookups and YARA are private. Only unknown *executables* are uploaded
+  (config: `upload_enabled`). Never upload personal files — the extension list prevents it.
+
+## Install (any Windows 10/11 laptop, Home or Pro)
+
+Prerequisites: admin rights, internet, a [VirusTotal API key](https://www.virustotal.com/gui/my-apikey)
+(optional — YARA-only mode works without).
+
+```powershell
+# from an elevated PowerShell
+git clone https://github.com/<you>/FileGate.git C:\Tools\FileGate
+cd C:\Tools\FileGate
+.\Setup.ps1
+```
+
+That is the whole install. Setup downloads everything else at install time (Sysmon with
+our config, official YARA binaries, the weekly YARA Forge packs), compiles the rule
+packs, registers a logon scheduled task, and drops a harmless self-test file to prove
+the pipeline end-to-end. Nothing binary is committed to the repo.
+
+Re-running Setup is safe (idempotent); it never overwrites your `config.json`.
+
+## Step 0 — if you're replacing Kaspersky (this machine's history)
+
+FileGate assumes **Microsoft Defender real-time protection is ON**. While Kaspersky is
+installed, Defender sits passive. When the subscription lapses:
+
+1. Uninstall Kaspersky normally; then run Kaspersky's [`kavremover`](https://support.kaspersky.com/uni-install)
+   tool (leftover drivers/filters can keep Defender passive).
+2. Windows Security → Virus & threat protection → confirm real-time protection is on.
+3. `Get-MpComputerStatus | Select RealTimeProtectionEnabled` → should print `True`.
+
+## Daily use
+
+| Question | Answer |
+|---|---|
+| How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |
+| Something got quarantined. Now what? | Open the newest log (`Logs\filegate-YYYYMMDD.jsonl`), find the `QUARANTINED` line, copy its `restore` string, paste into an elevated PowerShell. |
+| False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, the restore line puts it back. |
+| Keeping rules current | Monthly: `.\Setup.ps1 -UpdateRules` (re-downloads YARA Forge weekly packs + recompiles). |
+| Did anything happen today? | `Get-Content C:\Tools\FileGate\Logs\filegate-<today>.jsonl` — every decision is one line. |
+
+## Uninstall
+
+```powershell
+& C:\Tools\FileGate\bin\Sysmon64.exe -u force      # removes the Sysmon driver+service
+Unregister-ScheduledTask -TaskName FileGate -Confirm:$false
+Remove-MpPreference -ExclusionPath C:\Tools\FileGate\Quarantine
+# optionally delete C:\Tools\FileGate entirely
+```
+
+## Verified on
+
+Windows 11 Pro 26H2 (build 26300), PowerShell 5.1. Windows 10 supported via an
+archived Microsoft-signed Sysmon build (auto-selected by Setup). Windows Home fully
+supported — nothing here needs Pro.
+
+## Roadmap (phase 2 — honeypot)
+
+Infostealer tripwires: plant bait files (fake Discord tokens, wallet dirs, browser
+credential stores in decoy locations) with audit ACLs. A legitimate program has no reason
+to read them; anything that does fires Security Event 4663 with the offending process
+name → kill the process, firewall-block its executable, toast. Inspiration: the
+removed "A Better Antivirus" project — same concept, rebuilt on native Windows
+mechanisms. Planned after the core gate has run stable.
+
+## Security notes for reviewers
+
+- `Quarantine\` is excluded from Defender (so our verdicts stay inspectable and
+  restores are possible). The folder is admins-ACLd and files carry a `.quarantined`
+  extension. If you'd rather Defender delete them, remove the exclusion.
+- Quarantine is *move + strip inheritance + admins-only* — not encryption. An
+  administrator can restore anything; that's the point.
+- Sysmon runs as a boot-start kernel driver — standard Microsoft Sysinternals
+  component, unsigned-config changes require admin. Uninstall anytime with
+  `Sysmon64 -u force`.
+- Everything FileGate does is visible in the JSONL logs, and `config.json` is
+  never committed (`.gitignore`).
