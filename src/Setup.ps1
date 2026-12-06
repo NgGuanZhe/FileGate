@@ -1,6 +1,6 @@
 # FileGate Setup - install, update rules, or repair. Idempotent: safe to rerun.
 # Run from an ELEVATED PowerShell, in the cloned repo:
-#   double-click Install.cmd   (or:  cd C:\Tools\FileGate ; .\src\Setup.ps1)
+#   double-click Install.cmd in the clone - any folder works   (or:  cd <clone> ; .\src\Setup.ps1)
 # Update YARA rules only (monthly):
 #   & "$env:ProgramFiles\FileGate\Setup.ps1" -UpdateRules   (the installed copy, not the clone)
 # Requires: Windows 10 or 11 (Home or Pro), PowerShell 5.1+, internet.

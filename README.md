@@ -73,14 +73,14 @@ Prerequisites: admin rights, internet, a [VirusTotal API key](https://www.virust
 (optional — YARA-only mode works without).
 
 ```powershell
-git clone https://github.com/<you>/FileGate.git C:\Tools\FileGate
+git clone https://github.com/<you>/FileGate.git C:\Tools\FileGate   # any folder works
 ```
 
 Then double-click **`Install.cmd`** in that folder (Windows asks for admin permission) — or run
 `.\src\Setup.ps1` from an elevated PowerShell. Setup asks for your VirusTotal key (Enter = skip) and
 whether to exclude the Quarantine folder from Defender.
 
-The clone is just the **source**. Setup installs the program to
+The clone is just the **source** — put it anywhere; after install you can move or delete it. Setup installs the program to
 `C:\Program Files\FileGate` — a location Windows already protects, so unelevated malware
 cannot rewrite, rename or replace the watcher that runs elevated. To update FileGate later:
 `git pull` in the clone, check `git status` shows no local changes you didn't make, then double-click
