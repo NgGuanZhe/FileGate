@@ -2,6 +2,7 @@
 # Run from an ELEVATED PowerShell:
 #   & "$env:ProgramFiles\FileGate\Restore.ps1"                 # pick from a numbered list
 #   & "$env:ProgramFiles\FileGate\Restore.ps1" -File <path>     # or name one directly
+#   Restore.ps1 -Id <8 hex> -Yes      # used by the FileGate app's Restore button (UAC prompt = the confirmation)
 #
 # Safety model: the elevated step NEVER writes outside the admin-only FileGate folder.
 # The file is unlocked into <install>\Restored\ (readable by users) and YOU copy it to
@@ -12,7 +13,7 @@
 # Sidecar paths are read as DATA; nothing is ever pasted into a shell.
 
 #Requires -Version 5.1
-param([string]$File)
+param([string]$File, [string]$Id, [switch]$Yes)
 # Elevated: never auto-load modules from user-writable dirs. PS puts Documents\WindowsPowerShell\Modules
 # FIRST in PSModulePath, so a planted module named like ConfigDefender would run as admin.
 $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
@@ -26,6 +27,13 @@ $QuarDir    = Join-Path $Root 'Quarantine'
 $RestoreDir = Join-Path $Root 'Restored'
 
 # ---------------------------------------------------------------- pick a file
+if ($Id) {
+    # the app passes only the sha256 prefix shown in its list - never a filename (no quoting/injection)
+    if ($Id -notmatch '^[0-9a-f]{8}$') { Write-Host "Bad id: $Id" -ForegroundColor Red; exit 1 }
+    $m = @(Get-ChildItem -LiteralPath $QuarDir -Filter "$Id`_*.quarantined" -ErrorAction SilentlyContinue)
+    if ($m.Count -ne 1) { Write-Host "Expected one quarantined file for id $Id, found $($m.Count)" -ForegroundColor Red; exit 1 }
+    $File = $m[0].FullName
+}
 if (-not $File) {
     $items = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
     if ($items.Count -eq 0) { Write-Host 'Quarantine is empty - nothing to restore.'; exit 0 }
@@ -66,7 +74,7 @@ if ($meta) {
     Write-Host "SHA-256:     $($meta.sha256)"
 } else { Write-Host 'No sidecar metadata - original location unknown.' -ForegroundColor Yellow }
 Write-Host ''
-$ans = Read-Host "Release this file to $RestoreDir ? [y/N]"
+$ans = if ($Yes) { 'y' } else { Read-Host "Release this file to $RestoreDir ? [y/N]" }
 if ($ans -ne 'y' -and $ans -ne 'Y') { Write-Host 'Cancelled - nothing changed.'; exit 0 }
 
 # ---------------------------------------------------------------- release (admin-only tree only)

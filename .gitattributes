@@ -3,3 +3,4 @@
 *.json text eol=crlf
 *.md text eol=crlf
 *.yar text eol=crlf
+*.cmd text eol=crlf

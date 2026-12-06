@@ -68,11 +68,12 @@ Prerequisites: admin rights, internet, a [VirusTotal API key](https://www.virust
 (optional — YARA-only mode works without).
 
 ```powershell
-# from an elevated PowerShell
 git clone https://github.com/<you>/FileGate.git C:\Tools\FileGate
-cd C:\Tools\FileGate
-.\Setup.ps1
 ```
+
+Then double-click **`Install.cmd`** in that folder (Windows asks for admin permission) — or run
+`.\Setup.ps1` from an elevated PowerShell. Afterwards open **FileGate** from the Start menu: a small
+window with Status, Activity and Quarantine tabs (Restore button included).
 
 The clone is just the **source**. Setup installs the program to
 `C:\Program Files\FileGate` — a location Windows already protects, so unelevated malware
@@ -102,12 +103,15 @@ installed, Defender sits passive. When the subscription lapses:
 | Question | Answer |
 |---|---|
 | How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |
-| Something got quarantined. Now what? | From an elevated PowerShell: `& "$env:ProgramFiles\FileGate\Restore.ps1"` — it lists quarantined files with the reason; pick a number. The file is unlocked into `C:\Program Files\FileGate\Restored\`; then, from a **normal** window or File Explorer, copy it wherever you want (the script prints where it came from). Its hash is allowlisted, so FileGate won't quarantine your copy again. The admin step never writes outside the FileGate folder, so a junction planted in a user folder can't redirect it. |
+| Something got quarantined. Now what? | Start menu → **FileGate** → Quarantine tab → select it → **Restore selected...** (Windows asks for admin permission). Or, from an elevated PowerShell: `& "$env:ProgramFiles\FileGate\Restore.ps1"` — it lists quarantined files with the reason; pick a number. The file is unlocked into `C:\Program Files\FileGate\Restored\`; then, from a **normal** window or File Explorer, copy it wherever you want (the script prints where it came from). Its hash is allowlisted, so FileGate won't quarantine your copy again. The admin step never writes outside the FileGate folder, so a junction planted in a user folder can't redirect it. |
 | False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, `Restore.ps1` puts it back. |
 | Keeping rules current | Monthly, elevated: `& "$env:ProgramFiles\FileGate\Setup.ps1" -UpdateRules` (re-downloads the YARA Forge core pack + recompiles). Use the installed copy, not the clone: anything on your account can edit `C:\Tools\FileGate`. |
 | Did anything happen today? | `Get-Content "$env:ProgramFiles\FileGate\Logs\filegate-<today>.jsonl"` — every decision is one line (no admin needed to read logs). |
 
 ## Uninstall
+
+**Settings → Apps → FileGate → Uninstall** (removes Sysmon, the task, the Defender exclusion, the
+Start menu entry and `C:\Program Files\FileGate`). The manual equivalent:
 
 ```powershell
 & "$env:ProgramFiles\FileGate\bin\Sysmon64.exe" -u force   # removes the Sysmon driver+service

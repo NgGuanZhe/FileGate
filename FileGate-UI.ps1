@@ -1,0 +1,201 @@
+# FileGate app window - status, activity and quarantine at a glance. Runs UNELEVATED and
+# only READS: Logs\status.json (written by the watcher) and the daily JSONL logs.
+# The one action, Restore, launches Restore.ps1 elevated (Windows UAC prompt) with an
+# 8-hex-char id - never a filename, so a malicious filename cannot inject anything.
+# Opened from the Start menu shortcut Setup creates.
+
+#Requires -Version 5.1
+param([switch]$NoShow)   # -NoShow: build + fill the window without displaying it (tests)
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+
+$Root       = Split-Path -Parent $MyInvocation.MyCommand.Path
+$LogDir     = Join-Path $Root 'Logs'
+$RestoreDir = Join-Path $Root 'Restored'
+
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="FileGate" Width="900" Height="560" MinWidth="700" MinHeight="420"
+        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="13" Background="#F4F5F7">
+  <DockPanel>
+    <Border x:Name="Banner" DockPanel.Dock="Top" Padding="24,18" Background="#2E7D32">
+      <StackPanel>
+        <TextBlock x:Name="BannerTitle" Text="Checking..." FontSize="24" FontWeight="SemiBold" Foreground="White"/>
+        <TextBlock x:Name="BannerSub" Text="" FontSize="13" Foreground="#E8F5E9" Margin="0,4,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
+    <DockPanel DockPanel.Dock="Bottom" Margin="12,8">
+      <Button x:Name="BtnRefresh" Content="Refresh" Padding="14,4" DockPanel.Dock="Right"/>
+      <Button x:Name="BtnLogs" Content="Open logs folder" Padding="14,4" Margin="0,0,8,0" DockPanel.Dock="Right"/>
+      <TextBlock x:Name="Footer" VerticalAlignment="Center" Foreground="#666"/>
+    </DockPanel>
+    <TabControl Margin="12,12,12,0">
+      <TabItem Header="  Status  ">
+        <StackPanel Margin="20">
+          <TextBlock x:Name="StWatcher"  Margin="0,4"/>
+          <TextBlock x:Name="StDefender" Margin="0,4"/>
+          <TextBlock x:Name="StVt"       Margin="0,4"/>
+          <TextBlock x:Name="StQuar"     Margin="0,4"/>
+          <TextBlock x:Name="StWaiting"  Margin="0,4"/>
+          <TextBlock x:Name="StToday"    Margin="0,4"/>
+          <TextBlock Margin="0,18,0,0" Foreground="#666" TextWrapping="Wrap"
+            Text="FileGate checks every new executable, script and installer with YARA rules and VirusTotal, and quarantines malware. It works alongside your antivirus, not instead of it."/>
+        </StackPanel>
+      </TabItem>
+      <TabItem Header="  Activity  ">
+        <DataGrid x:Name="GridAct" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                  GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7" Margin="6">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Time"    Binding="{Binding Time}"   Width="140"/>
+            <DataGridTextColumn Header="Result"  Binding="{Binding Result}" Width="170"/>
+            <DataGridTextColumn Header="File"    Binding="{Binding File}"   Width="200"/>
+            <DataGridTextColumn Header="Details" Binding="{Binding Details}" Width="*"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </TabItem>
+      <TabItem x:Name="TabQuar" Header="  Quarantine  ">
+        <DockPanel Margin="6">
+          <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8,0,0">
+            <Button x:Name="BtnRestore" Content="Restore selected..." Padding="14,4" IsEnabled="False"/>
+            <Button x:Name="BtnRestored" Content="Open Restored folder" Padding="14,4" Margin="8,0,0,0"/>
+            <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#666"
+              Text="Restore asks for admin permission, then puts the file in the Restored folder for you to copy."/>
+          </StackPanel>
+          <DataGrid x:Name="GridQuar" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                    SelectionMode="Single" GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="Quarantined" Binding="{Binding Time}"   Width="140"/>
+              <DataGridTextColumn Header="File"        Binding="{Binding Name}"   Width="200"/>
+              <DataGridTextColumn Header="Why"         Binding="{Binding Reason}" Width="*"/>
+              <DataGridTextColumn Header="Came from"   Binding="{Binding From}"   Width="220"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+      </TabItem>
+    </TabControl>
+  </DockPanel>
+</Window>
+'@
+
+$win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$ui = @{}
+$xaml.SelectNodes('//*[@*[local-name()="Name"]]') | ForEach-Object { $n = $_.Attributes['x:Name'].Value; $ui[$n] = $win.FindName($n) }
+
+$Friendly = @{
+    'quarantined' = 'Quarantined'; 'quarantined-swapped' = 'Quarantined (swapped)'; 'clean' = 'Clean'
+    'logged' = 'Logged (HackTool/PUP)'; 'unknown' = 'Unknown to VirusTotal'; 'vt-deferred' = 'Waiting for VirusTotal'
+    'allowlisted' = 'Allowed (you restored it)'; 'vanished' = 'Removed before check'; 'unchecked' = 'Not checked'
+    'quarantine-refused' = 'NOT quarantined (link)'; 'reparse-refused' = 'Suspicious folder swap'
+    'quarantined-acl-failed' = 'Quarantined (lock failed)'; 'quarantine-aborted' = 'Quarantine aborted'
+}
+
+function Get-LocalTime([string]$iso) {
+    try { return ([datetime]::Parse($iso, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd HH:mm') } catch { return $iso }
+}
+
+function Read-Status {
+    $p = Join-Path $LogDir 'status.json'
+    try { if (Test-Path -LiteralPath $p) { return Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } } catch { }
+    return $null
+}
+
+function Read-Activity {
+    $rows = New-Object System.Collections.ArrayList
+    $files = @(Get-ChildItem -LiteralPath $LogDir -Filter 'filegate-*.jsonl' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 2)
+    foreach ($f in $files) {
+        $lines = @(Get-Content -LiteralPath $f.FullName -Tail 400 -ErrorAction SilentlyContinue)
+        [array]::Reverse($lines)
+        foreach ($l in $lines) {
+            try { $e = $l | ConvertFrom-Json } catch { continue }
+            $verdict = [string]$e.verdict
+            $msg = [string]$e.msg
+            # only per-file decisions; plain housekeeping lines stay in the raw log
+            if (-not $verdict -and $msg -notmatch '^(QUARANTINE|vt |yara |locked|giving up|file keeps)') { continue }
+            $file = ''
+            if ($msg -match '([A-Za-z]:\\[^\r\n]+?)(\s*\(.*\))?$') { $file = Split-Path $Matches[1] -Leaf }
+            $result = if ($verdict -and $Friendly.ContainsKey($verdict)) { $Friendly[$verdict] } elseif ($verdict) { $verdict } else { [string]$e.level }
+            [void]$rows.Add([pscustomobject]@{ Time = Get-LocalTime $e.ts; Result = $result; File = $file; Details = $(if ($e.reason) { [string]$e.reason } else { $msg }) })
+            if ($rows.Count -ge 300) { return ,$rows.ToArray() }
+        }
+    }
+    return ,$rows.ToArray()
+}
+
+function Test-WatcherRunning($st) {
+    try { if ((Get-ScheduledTask -TaskName 'FileGate' -ErrorAction Stop).State -eq 'Running') { return $true } } catch { }
+    # fallback: heartbeat (status.json is rewritten every 30 s; long VT queues can delay it)
+    if ($st -and $st.heartbeat) {
+        try { return ((Get-Date).ToUniversalTime() - [datetime]::Parse($st.heartbeat, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes -lt 10 } catch { }
+    }
+    return $false
+}
+
+function Update-View {
+    $st = Read-Status
+    $running = Test-WatcherRunning $st
+    $act = Read-Activity
+    $quar = @(if ($st -and $st.quarantine) { $st.quarantine | ForEach-Object {
+        [pscustomobject]@{ Id = [string]$_.id; Time = Get-LocalTime $_.time; Name = [string]$_.name; Reason = [string]$_.reason
+                           From = $(if ($_.originalPath) { Split-Path ([string]$_.originalPath) -Parent } else { '' }) } } })
+    $today = (Get-Date).ToString('yyyy-MM-dd')
+    $todayRows = @($act | Where-Object { $_.Time -like "$today*" })
+
+    if (-not $running) {
+        $ui.Banner.Background = '#C62828'; $ui.BannerTitle.Text = 'FileGate is not running'
+        $ui.BannerSub.Text = 'New files are not being checked. Sign out and back in, or re-run Setup. Check the logs folder for the reason.'
+    } elseif ($st -and $st.defenderRtp -eq $false) {
+        $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'Protected - with a warning'
+        $ui.BannerSub.Text = 'FileGate is running, but Microsoft Defender real-time protection is off. FileGate is a second gate, not a replacement.'
+    } else {
+        $ui.Banner.Background = '#2E7D32'; $ui.BannerTitle.Text = 'You are protected'
+        $ui.BannerSub.Text = 'FileGate is watching new files across the whole computer.'
+    }
+    $ui.StWatcher.Text  = 'Watcher:  ' + $(if ($running) { 'running' } else { 'NOT running' }) + $(if ($st) { "   (last update $(Get-LocalTime $st.heartbeat), $($st.version))" } else { '' })
+    $ui.StDefender.Text = 'Defender real-time protection:  ' + $(if (-not $st -or $null -eq $st.defenderRtp) { 'unknown' } elseif ($st.defenderRtp) { 'on' } else { 'OFF' })
+    $ui.StVt.Text       = 'VirusTotal:  ' + $(if (-not $st) { 'unknown' } elseif (-not $st.vtKey) { 'no API key (YARA-only mode)' } else { "$($st.vtUsedToday) of $($st.vtCap) lookups used today" })
+    $ui.StQuar.Text     = "Quarantined files:  $($quar.Count)"
+    $ui.StWaiting.Text  = 'Files waiting for a verdict:  ' + $(if ($st) { $st.waiting } else { 'unknown' })
+    $ui.StToday.Text    = "Checked today:  $($todayRows.Count)   (quarantined: $(@($todayRows | Where-Object { $_.Result -like 'Quarantined*' }).Count))"
+    $ui.TabQuar.Header  = "  Quarantine ($($quar.Count))  "
+    $ui.GridAct.ItemsSource  = $act
+    $ui.GridQuar.ItemsSource = $quar
+    $ui.Footer.Text = "Updated $(Get-Date -Format 'HH:mm:ss')"
+    return @{ running = $running; activity = $act.Count; quarantine = $quar.Count }
+}
+
+$ui.BtnRefresh.Add_Click({ $null = Update-View })
+$ui.BtnLogs.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$LogDir`"" })
+$ui.BtnRestored.Add_Click({ if (Test-Path -LiteralPath $RestoreDir) { Start-Process explorer.exe -ArgumentList "`"$RestoreDir`"" } })
+$ui.GridQuar.Add_SelectionChanged({ $ui.BtnRestore.IsEnabled = ($null -ne $ui.GridQuar.SelectedItem) })
+$ui.BtnRestore.Add_Click({
+    $it = $ui.GridQuar.SelectedItem
+    if (-not $it) { return }
+    $id = [string]$it.Id
+    if ($id -notmatch '^[0-9a-f]{8}$') { [Windows.MessageBox]::Show('Unexpected entry - refresh and try again.', 'FileGate') | Out-Null; return }
+    $q = "Release '$($it.Name)'?`n`nIt was quarantined because:`n$($it.Reason)`n`nOnly restore files you trust. Windows will ask for admin permission next."
+    if ([Windows.MessageBox]::Show($q, 'FileGate - Restore', 'YesNo', 'Warning') -ne 'Yes') { return }
+    try {
+        $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        $p = Start-Process $ps -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Root 'Restore.ps1')`"", '-Id', $id, '-Yes')
+        if ($p.ExitCode -eq 0) {
+            [Windows.MessageBox]::Show("Released to the Restored folder. Copy it wherever you want; FileGate won't quarantine it again.", 'FileGate') | Out-Null
+            Start-Process explorer.exe -ArgumentList "`"$RestoreDir`""
+        } else {
+            [Windows.MessageBox]::Show("Restore failed (exit $($p.ExitCode)). See the logs folder.", 'FileGate', 'OK', 'Error') | Out-Null
+        }
+    } catch {
+        [Windows.MessageBox]::Show('Restore cancelled (admin permission was not given).', 'FileGate') | Out-Null
+    }
+    $null = Update-View
+})
+
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromSeconds(15)
+$timer.Add_Tick({ $null = Update-View })
+
+$r = Update-View
+if ($NoShow) { "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text)"; return }
+$timer.Start()
+$null = $win.ShowDialog()

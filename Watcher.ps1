@@ -650,6 +650,40 @@ function Poll-VtAnalyses {
     $script:VtPoll = $still
 }
 
+# ---------------------------------------------------------------- status for the FileGate app
+function Write-Status {
+    # Logs\status.json: read by the unelevated FileGate window (it cannot list the admin-only
+    # Quarantine\ itself). Single writer = this elevated watcher; the window only reads.
+    try {
+        $now = Get-Date
+        if (-not $script:rtpTicks -or ($now.Ticks - $script:rtpTicks) -gt 300 * $TicksPerSec) {
+            $script:rtp = $null
+            try { $script:rtp = [bool](Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled } catch { }
+            $script:rtpTicks = $now.Ticks
+        }
+        $q = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -ErrorAction SilentlyContinue | ForEach-Object {
+            $m = $null
+            try { $m = Get-Content -LiteralPath ($_.FullName + '.json') -Raw | ConvertFrom-Json } catch { }
+            [ordered]@{
+                id           = $_.Name.Substring(0, 8)      # sha256 prefix: the ONLY thing the app passes to Restore.ps1
+                name         = if ($m -and $m.originalPath) { Split-Path ([string]$m.originalPath) -Leaf } else { $_.Name }
+                reason       = if ($m) { [string]$m.reason } else { '' }
+                time         = if ($m) { [string]$m.quarantinedTime } else { $_.LastWriteTimeUtc.ToString('o') }
+                originalPath = if ($m) { [string]$m.originalPath } else { '' }
+            }
+        })
+        $used = if ($script:vtDay -eq $now.ToString('yyyyMMdd')) { [int]$script:vtCount } else { 0 }
+        $tmp = Join-Path $LogDir 'status.json.tmp'
+        [ordered]@{
+            heartbeat = $now.ToUniversalTime().ToString('o'); version = 'rev 3.2'
+            defenderRtp = $script:rtp; vtKey = [bool]$Config.vt_api_key; vtUsedToday = $used; vtCap = $Config.vt_daily_cap
+            waiting = $script:Pending.Count + @($script:Deferred).Count + @($script:VtPoll).Count + @($script:RetryQueue).Count
+            quarantine = $q
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination (Join-Path $LogDir 'status.json') -Force
+    } catch { Write-Log 'warn' "status write failed: $($_.Exception.Message)" }
+}
+
 # ---------------------------------------------------------------- stability gate (one pending entry)
 function Test-PendingReady($it) {
     # returns 'wait' | 'ready' | 'gone'. Ready = no writer holds the file AND size + write time
@@ -730,7 +764,8 @@ if (-not $script:State) {
     Write-Log 'info' "state initialized; bookmark set to newest record $newest (backlog skipped)"
 }
 
-Write-Log 'info' 'watcher started (rev 3)'
+Write-Log 'info' 'watcher started (rev 3.2)'
+$script:statusTicks = 0
 
 # ---------------------------------------------------------------- main loop
 while ($true) {
@@ -812,7 +847,10 @@ while ($true) {
         # --- 4. poll pending VT analyses (backed off per entry)
         Poll-VtAnalyses
 
-        # --- 5. persist state
+        # --- 5. status for the app (every 30 s)
+        if ([datetime]::UtcNow.Ticks - $script:statusTicks -gt 30 * $TicksPerSec) { Write-Status; $script:statusTicks = [datetime]::UtcNow.Ticks }
+
+        # --- 6. persist state
         Save-State
     } catch {
         Write-Log 'warn' "loop error: $($_.Exception.Message)"

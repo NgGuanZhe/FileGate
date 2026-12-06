@@ -71,7 +71,7 @@ if (-not $UpdateRules) {
     if ($Src -ne $Root) {
         # Setup.ps1 too: the monthly elevated -UpdateRules then runs from the protected copy, not the
         # user-writable clone (anything unelevated can edit C:\Tools\FileGate)
-        foreach ($f in @('Setup.ps1', 'Watcher.ps1', 'Restore.ps1', 'sysmon-filegate.xml', 'config.example.json', 'rules\local-test.yar')) {
+        foreach ($f in @('Setup.ps1', 'Watcher.ps1', 'Restore.ps1', 'FileGate-UI.ps1', 'Uninstall.ps1', 'sysmon-filegate.xml', 'config.example.json', 'rules\local-test.yar')) {
             Copy-Item -LiteralPath (Join-Path $Src $f) -Destination (Join-Path $Root $f) -Force
         }
         Write-Host "Program files copied to $Root." -ForegroundColor Green
@@ -268,6 +268,26 @@ if (-not $UpdateRules) {
     Start-ScheduledTask -TaskName 'FileGate'
     Write-Host 'Watcher started.' -ForegroundColor Green
 
+    # ---------------------------------------------------------------- app entry points
+    $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $lnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate.lnk"
+    $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+    $sh.TargetPath = $ps
+    $sh.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`""
+    $sh.IconLocation = "$env:SystemRoot\System32\shell32.dll,47"
+    $sh.Description = 'FileGate - status, activity and quarantine'
+    $sh.WorkingDirectory = $Root
+    $sh.Save()
+    # Settings -> Apps entry with a normal Uninstall button
+    $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate'
+    New-Item -Path $arp -Force | Out-Null
+    $vals = @{ DisplayName = 'FileGate'; DisplayVersion = '3.2'; Publisher = 'FileGate (local)'; InstallLocation = $Root
+               DisplayIcon = "$env:SystemRoot\System32\shell32.dll,47"
+               UninstallString = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Root\Uninstall.ps1`"" }
+    foreach ($k in $vals.Keys) { New-ItemProperty -Path $arp -Name $k -Value $vals[$k] -PropertyType String -Force | Out-Null }
+    foreach ($k in 'NoModify', 'NoRepair') { New-ItemProperty -Path $arp -Name $k -Value 1 -PropertyType DWord -Force | Out-Null }
+    Write-Host 'Start menu entry "FileGate" and Settings -> Apps entry created.' -ForegroundColor Green
+
     # ---------------------------------------------------------------- self-test (unique every run)
     Start-Sleep -Seconds 10   # let the watcher boot and set its bookmark first
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'
@@ -283,4 +303,7 @@ if (-not $UpdateRules) {
 Write-Host ''
 Write-Host "Setup complete. Installed to $Root. Logs: $Root\Logs\filegate-YYYYMMDD.jsonl" -ForegroundColor Cyan
 if ($UpdateRules) { Write-Host 'Rules updated. No restart needed - the watcher loads core.bin per scan.' }
-else { Write-Host "Monthly rule update (elevated):  & `"$Root\Setup.ps1`" -UpdateRules" -ForegroundColor Cyan }
+else {
+    Write-Host 'Open FileGate from the Start menu to see status, activity and quarantined files.' -ForegroundColor Cyan
+    Write-Host "Monthly rule update (elevated):  & `"$Root\Setup.ps1`" -UpdateRules" -ForegroundColor Cyan
+}
