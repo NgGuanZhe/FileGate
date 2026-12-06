@@ -28,6 +28,8 @@ $script:StatePath = Join-Path $Root 'state.json'
 $script:AllowPath = Join-Path $Root 'allowlist.json'
 $script:EventLog  = 'Microsoft-Windows-Sysmon/Operational'
 $script:SelfRoot  = $Root.ToLower() + '\'
+$script:SelfTestDir = $script:SelfRoot + 'selftest\'   # Setup's admin-only test drop: scanned like any file
+$FileGateVersion  = '3.5'   # the one version string (Setup reads it from here for Settings -> Apps)
 $script:lastVt     = [datetime]::MinValue
 $script:Pending    = @{}   # lower-case path -> file waiting for stability
 $script:VtPoll     = @()   # pending VT analysis polls
@@ -410,7 +412,7 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
         # by a junction planted meanwhile (admin file overwrite). A file swapped mid-quarantine is
         # suspicious anyway; the user can still release it with Restore.ps1.
         $moved = [string](Get-FileHash -LiteralPath $dest -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
-        } catch { }
+        } catch { Write-Log 'warn' "post-move hash failed (Restore re-checks the bytes): $dest" }
         if ($moved -and $moved -ne $sha256) {
             Write-Log 'warn' "file changed between scan and quarantine - kept in quarantine for review: $path" @{ verdict = 'quarantined-swapped'; sha256 = $sha256; movedSha = $moved; image = $image }
             $reason = "$reason - FILE WAS SWAPPED during quarantine (scanned $sha256, moved $moved)"
@@ -425,10 +427,12 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
         $aclOk = $aclOk -and ($LASTEXITCODE -eq 0)
         if (-not $aclOk) {
             Write-Log 'warn' "QUARANTINE ACL FAILED - file moved but may still be user-accessible: $dest" @{ verdict = 'quarantined-acl-failed'; sha256 = $sha256 }
-            Send-Toast 'FileGate: quarantine lock failed' "$leaf was moved but its permissions could not be locked - see logs"
+            Send-Toast 'FileGate: quarantine lock failed' "$leaf was moved but its permissions could not be locked - retrying"
+            $script:needRepair = $true
         }
         # sidecar metadata: restore info that survives log rotation; paths are data, never pasted as code
         $sidecar = $dest + '.json'
+        try {
         @{
             originalPath    = $path
             sha256          = $sha256
@@ -436,7 +440,11 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
             quarantinedTime = (Get-Date).ToUniversalTime().ToString('o')
             quarantinedPath = $dest
             image           = $image
-        } | ConvertTo-Json | Set-Content -LiteralPath $sidecar -Encoding UTF8
+        } | ConvertTo-Json | Set-Content -LiteralPath $sidecar -Encoding UTF8 -ErrorAction Stop
+        } catch {
+            Write-Log 'warn' "quarantine record write failed - will recreate: $sidecar ($($_.Exception.Message))"
+            $script:needRepair = $true
+        }
         $script:statusTicks = 0   # refresh the app's status on the next loop, not up to 30 s later
         if ($aclOk) { Send-Toast 'FileGate quarantined a file' "$leaf - $reason" }
         Write-Log 'warn' "QUARANTINED: $path" @{
@@ -452,6 +460,29 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
         # e.g. the program is running and holds its own file: try again in 10 min (up to 3 days)
         if (Test-Path -LiteralPath $path) { Add-Deferred $path $image $isPe }
         return $false
+    }
+}
+
+function Repair-Quarantine {
+    # Containment is complete only when every quarantined file is admin-owned with inherited
+    # (admin-only) permissions AND has its record. Re-applied at startup and after any failure.
+    $script:needRepair = $false
+    foreach ($q in @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -ErrorAction SilentlyContinue)) {
+        & "$env:SystemRoot\System32\icacls.exe" $q.FullName /reset 2>$null | Out-Null
+        $ok = ($LASTEXITCODE -eq 0)
+        & "$env:SystemRoot\System32\icacls.exe" $q.FullName /setowner '*S-1-5-32-544' 2>$null | Out-Null
+        if (-not $ok -or $LASTEXITCODE -ne 0) { $script:needRepair = $true; Write-Log 'warn' "quarantine lock still failing: $($q.FullName)" }
+        $sc = $q.FullName + '.json'
+        if (-not (Test-Path -LiteralPath $sc)) {
+            try {
+                @{
+                    originalPath = ''; reason = 'record lost - recreated by FileGate'; image = ''
+                    sha256 = [string](Get-FileHash -LiteralPath $q.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+                    quarantinedTime = $q.LastWriteTimeUtc.ToString('o'); quarantinedPath = $q.FullName
+                } | ConvertTo-Json | Set-Content -LiteralPath $sc -Encoding UTF8 -ErrorAction Stop
+                Write-Log 'warn' "quarantine record recreated: $sc"
+            } catch { $script:needRepair = $true }
+        }
     }
 }
 
@@ -521,7 +552,7 @@ function Get-CacheVerdict([string]$sha) {
     if ($parts.Count -lt 3 -or $parts[2] -ne [string](Get-RulesStamp)) { $script:State.cache.Remove($sha); return $null }
     $age = 999
     try { $age = ((Get-Date) - [datetime]::ParseExact($d, 'yyyyMMdd', $null)).TotalDays } catch { }
-    $ttl = if ($v -eq 'vt-unknown-hash') { 1 } else { 7 }
+    $ttl = if ($v -like 'vt-unknown*') { 1 } else { 7 }
     if ($age -gt $ttl) { $script:State.cache.Remove($sha); return $null }
     return $v
 }
@@ -597,11 +628,13 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         # a local-only verdict must not stand in for a VT check that applies now (key added since,
         # or the same bytes turned up outside the folder that was out of VT scope)
         if ($cached -in 'yara-only-clean', 'yara-logonly' -and $Config.vt_api_key -and (Get-VtScope $path $isPe) -eq 'vt') { $cached = $null }
+        # hash-only lookup because uploads were off; they are on now -> look again (and upload)
+        if ($cached -eq 'vt-unknown-upload-off' -and $Config.upload_enabled) { $cached = $null }
         if ($cached) {
             $hold.Dispose()
             if ($cached -like '*-quarantined') {
                 # known malware again (2nd copy, re-extracted zip): quarantine instantly, no VT quota spent
-                $null = Invoke-Quarantine $path $sha "known malware (seen before: $cached)" $image
+                $null = Invoke-Quarantine $path $sha "known malware (seen before: $cached)" $image $isPe
                 return
             }
             Write-Log 'info' "cached verdict ($cached): $path" @{ sha256 = $sha; image = $image }
@@ -616,8 +649,9 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             $hard = @($yara.hits | Where-Object { -not (Test-LogOnlyToken $_) })
             $soft = @($yara.hits | Where-Object { Test-LogOnlyToken $_ })
             if ($hard.Count -gt 0) {
-                $ok = Invoke-Quarantine $path $sha ("YARA malware rule: " + ($hard -join ', ')) $image $isPe
-                if ($ok) { Set-CacheVerdict $sha 'yara-quarantined' }
+                # cached even if the move failed: the retry then contains these bytes directly
+                Set-CacheVerdict $sha 'yara-quarantined'
+                $null = Invoke-Quarantine $path $sha ("YARA malware rule: " + ($hard -join ', ')) $image $isPe
                 return
             }
             if ($soft.Count -gt 0) {
@@ -654,30 +688,32 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
                 $id = Start-VtUpload $path $sha
                 if ($id -eq 'too-big') {
                     # permanent: retrying would only burn a VT lookup every 10 min for 3 days
-                    Set-CacheVerdict $sha 'vt-unknown-hash'
+                    if ($yara) { Set-CacheVerdict $sha 'vt-unknown-hash' }
                     Write-Log 'info' "vt unknown hash, too big to upload (YARA-only verdict): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
                 }
                 elseif ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
                 else { Write-Log 'info' "vt upload deferred (quota/offline): $path" @{ sha256 = $sha; image = $image }; Add-Deferred $path $image $isPe }
             } else {
-                Set-CacheVerdict $sha 'vt-unknown-hash'
-                Write-Log 'info' "vt unknown hash (not uploaded: script/non-executable): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
+                $eligible = (@($Config.upload_extensions) -contains $ext -or $isPe)
+                if ($yara) { Set-CacheVerdict $sha $(if ($eligible) { 'vt-unknown-upload-off' } else { 'vt-unknown-hash' }) }
+                Write-Log 'info' "vt unknown hash (not uploaded: $(if ($eligible) { 'uploads off' } else { 'script/non-executable' })): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
             }
             return
         }
         if ($v) {
             $action = Get-VtAction $v
             if ($action -eq 'quarantine') {
-                $ok = Invoke-Quarantine $path $sha "VT: $($v.malicious) engines malicious ($($v.highSignal) stealer/RAT-class)" $image $isPe
-                if ($ok) { Set-CacheVerdict $sha 'vt-quarantined' }
+                Set-CacheVerdict $sha 'vt-quarantined'   # even if the move fails: retry contains by hash
+                $null = Invoke-Quarantine $path $sha "VT: $($v.malicious) engines malicious ($($v.highSignal) stealer/RAT-class)" $image $isPe
                 return
             }
             if ($action -eq 'logonly') {
                 Write-Log 'info' "vt nuisance-class only (mal=$($v.malicious)): $path" @{ verdict = 'logged'; sha256 = $sha; vt = $v.malicious; classes = $v.classes; image = $image }
-                Set-CacheVerdict $sha 'vt-logonly'
+                # YARA failed this time -> not a complete check: don't cache, the next sighting runs YARA again
+                if ($yara) { Set-CacheVerdict $sha 'vt-logonly' }
                 return
             }
-            Set-CacheVerdict $sha 'vt-clean'
+            if ($yara) { Set-CacheVerdict $sha 'vt-clean' }
             Write-Log 'info' "clean (vt malicious=$($v.malicious)): $path" @{ verdict = 'clean'; sha256 = $sha; image = $image }
             return
         }
@@ -766,10 +802,10 @@ function Write-Status {
         $used = if ($script:vtDay -eq $now.ToString('yyyyMMdd')) { [int]$script:vtCount } else { 0 }
         $tmp = Join-Path $LogDir 'status.json.tmp'
         [ordered]@{
-            heartbeat = $now.ToUniversalTime().ToString('o'); version = 'rev 3.2'
+            heartbeat = $now.ToUniversalTime().ToString('o'); version = $FileGateVersion
             defenderRtp = $script:rtp; vtKey = [bool]$Config.vt_api_key; vtUsedToday = $used; vtCap = $Config.vt_daily_cap
             sysmon = ((Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status -eq 'Running') -and ($script:channelOk -ne $false)
-            yara = (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) -and (Test-Path -LiteralPath (Join-Path $BinDir 'yara64.exe')) -and ($script:yaraOk -ne $false)
+            yara = (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) -and (Test-Path -LiteralPath (Join-Path $BinDir 'yara64.exe')) -and ($script:yaraOk -eq $true)
             waiting = $script:Pending.Count + @($script:Deferred).Count + @($script:VtPoll).Count + @($script:RetryQueue).Count
             quarantine = $q
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
@@ -884,7 +920,10 @@ if (-not $script:State) {
     Write-Log 'info' "state initialized; bookmark set to newest record $newest (backlog skipped)"
 }
 
-Write-Log 'info' 'watcher started (rev 3.2)'
+Write-Log 'info' "watcher started (rev $FileGateVersion)"
+Repair-Quarantine
+# YARA health starts unverified: one harmless probe so the dashboard reflects a real scan
+try { if (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) { $null = Invoke-Yara "$env:SystemRoot\win.ini" (Join-Path $RulesDir 'core.bin') } } catch { $script:yaraOk = $false }
 $script:statusTicks = 0
 
 # ---------------------------------------------------------------- main loop
@@ -910,7 +949,7 @@ while ($true) {
                 $path = Get-EventField $ev 'TargetFilename'
                 if (-not $path) { continue }
                 $path = Get-BasePath $path                 # strip ":Zone.Identifier"
-                if ($path.ToLower().StartsWith($SelfRoot)) { continue }   # our own files
+                if ($path.ToLower().StartsWith($SelfRoot) -and -not $path.ToLower().StartsWith($SelfTestDir)) { continue }   # our own files
                 $isPe = ($ev.Id -eq 29)                    # Sysmon saw a PE header: gate regardless of extension
                 $ext = [IO.Path]::GetExtension((Get-FinalName $path)).ToLower()
                 if (-not $isPe -and @($Config.gated_extensions) -notcontains $ext) { continue }
@@ -962,7 +1001,10 @@ while ($true) {
         Poll-VtAnalyses
 
         # --- 5. status for the app (every 30 s)
-        if ([datetime]::UtcNow.Ticks - $script:statusTicks -gt 30 * $TicksPerSec) { Write-Status; $script:statusTicks = [datetime]::UtcNow.Ticks }
+        if ([datetime]::UtcNow.Ticks - $script:statusTicks -gt 30 * $TicksPerSec) {
+            if ($script:needRepair) { Repair-Quarantine }
+            Write-Status; $script:statusTicks = [datetime]::UtcNow.Ticks
+        }
 
         # --- 6. persist state
         Save-State

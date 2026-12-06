@@ -202,7 +202,11 @@ mechanisms. Planned after the core gate has run stable.
   watcher catches up from the 64 MB event log at next sign-in.
 - Logs, `status.json` and `Restored\` are readable by all local users (paths and file names of what
   was checked). Fine on a personal PC; on a shared PC, treat them as visible to other users.
-- The file is write-locked while it is hashed and YARA-scanned, so the verdict matches the bytes.
+- The file is write-locked while it is hashed and YARA-scanned (its folders can't be renamed either),
+  so the verdict matches the bytes. If YARA fails on a file, a VirusTotal result for it isn't cached
+  as final — the next time the file shows up, YARA runs again.
+- Quarantine is re-checked at every watcher start: each quarantined file is re-locked admin-only and
+  a lost record is recreated.
   Between the scan and the move it is free again; a swap there is caught by the post-move hash and
   the file stays quarantined, flagged.
 - Rule updates download the latest YARA Forge core pack (not pinned, so updates keep working).

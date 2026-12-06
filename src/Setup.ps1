@@ -63,7 +63,7 @@ Write-Host "== FileGate Setup (rev 3) - installing to $Root ==" -ForegroundColor
 
 # ---------------------------------------------------------------- install files + folders + config
 if (-not $UpdateRules) {
-    foreach ($d in @('', 'bin', 'rules', 'Logs', 'Quarantine', 'Restored', '.private')) {
+    foreach ($d in @('', 'bin', 'rules', 'Logs', 'Quarantine', 'Restored', '.private', 'selftest')) {
         $p = Join-Path $Root $d
         if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
     }
@@ -337,7 +337,7 @@ if (-not $UpdateRules) {
     # Settings -> Apps entry with a normal Uninstall button
     $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate'
     New-Item -Path $arp -Force | Out-Null
-    $vals = @{ DisplayName = 'FileGate'; DisplayVersion = '3.2'; Publisher = 'FileGate (local)'; InstallLocation = $Root
+    $vals = @{ DisplayName = 'FileGate'; DisplayVersion = $(if ((Get-Content -Raw (Join-Path $Root 'Watcher.ps1')) -match "FileGateVersion\s*=\s*'([0-9.]+)'") { $Matches[1] } else { '0' }); Publisher = 'FileGate (local)'; InstallLocation = $Root
                DisplayIcon = "$env:SystemRoot\System32\shell32.dll,47"
                UninstallString = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Root\Uninstall.ps1`"" }
     foreach ($k in $vals.Keys) { New-ItemProperty -Path $arp -Name $k -Value $vals[$k] -PropertyType String -Force | Out-Null }
@@ -347,19 +347,25 @@ if (-not $UpdateRules) {
     # ---------------------------------------------------------------- self-test (unique every run)
     Start-Sleep -Seconds 10   # let the watcher boot and set its bookmark first
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'
-    $testPath = Join-Path $env:USERPROFILE "Downloads\filegate-selftest-$stamp.ps1"
+    # admin-only folder inside the install dir (the watcher scans it like any other place): an
+    # elevated write into a user folder like Downloads could be redirected by a planted link
+    $testPath = Join-Path $Root "selftest\filegate-selftest-$stamp.ps1"
     # marker split in two so Setup.ps1 itself never matches the self-test YARA rule (the repo is scanned too)
-    Set-Content -Path $testPath -Value (('FILEGATE_QUARANTINE_' + 'TEST') + " $stamp") -Encoding ASCII
+    $fs = [IO.File]::Open($testPath, 'CreateNew', 'Write', 'None')
+    try { $b = [Text.Encoding]::ASCII.GetBytes(('FILEGATE_QUARANTINE_' + 'TEST') + " $stamp"); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
     Write-Host ''
     Write-Host "Self-test: created $testPath - waiting for FileGate to quarantine it (up to 90 s)..." -ForegroundColor Cyan
     $passed = $false
     for ($i = 0; $i -lt 45 -and -not $passed; $i++) {
         Start-Sleep -Seconds 2
-        $passed = (-not (Test-Path -LiteralPath $testPath)) -and
-                  @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter "*filegate-selftest-$stamp*.quarantined" -ErrorAction SilentlyContinue).Count -eq 1
+        $qf = @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter "*filegate-selftest-$stamp*.quarantined" -ErrorAction SilentlyContinue)
+        # complete containment: moved, recorded (sidecar) and admin-owned
+        $passed = (-not (Test-Path -LiteralPath $testPath)) -and $qf.Count -eq 1 -and
+                  (Test-Path -LiteralPath ($qf[0].FullName + '.json')) -and
+                  ((Get-Acl -LiteralPath $qf[0].FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544')
     }
     if ($passed) {
-        Write-Host 'SELF-TEST PASSED: Sysmon saw the file, YARA flagged it, and it was quarantined.' -ForegroundColor Green
+        Write-Host 'SELF-TEST PASSED: Sysmon saw the file, YARA flagged it, and it was quarantined, locked and recorded.' -ForegroundColor Green
         Write-Host '(It shows in the FileGate app''s Quarantine tab - restore it to try that out, or just leave it.)'
     } else {
         Write-Host 'SELF-TEST FAILED: the test file was not quarantined within 90 s.' -ForegroundColor Red
