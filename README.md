@@ -80,7 +80,7 @@ installed, Defender sits passive. When the subscription lapses:
 | Question | Answer |
 |---|---|
 | How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |
-| Something got quarantined. Now what? | From an elevated PowerShell in `C:\Tools\FileGate`: `.\Restore.ps1 -File "C:\Tools\FileGate\Quarantine\<sha8>_<name>.quarantined"` — it reads the sidecar `.json` (original path, reason) and moves the file back. The toast and the `QUARANTINED` log line both name the file. |
+| Something got quarantined. Now what? | From an elevated PowerShell in `C:\Tools\FileGate`: `.\Restore.ps1` — it lists quarantined files with the reason; pick a number. The file is unlocked into `C:\Tools\FileGate\Restored\`; then, from a **normal** window or File Explorer, copy it wherever you want (the script prints where it came from). FileGate won't re-quarantine it (verdict cached by hash). The admin step never writes outside the FileGate folder, so a junction planted in a user folder can't redirect it. |
 | False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, `Restore.ps1` puts it back. |
 | Keeping rules current | Monthly: `.\Setup.ps1 -UpdateRules` (re-downloads YARA Forge weekly packs + recompiles). |
 | Did anything happen today? | `Get-Content C:\Tools\FileGate\Logs\filegate-<today>.jsonl` — every decision is one line. |

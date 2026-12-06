@@ -256,7 +256,7 @@ if (-not $UpdateRules) {
     Write-Host ''
     Write-Host "Self-test: created $testPath" -ForegroundColor Cyan
     Write-Host 'Expect a quarantine toast + the file moving to Quarantine\ within ~30 s.'
-    Write-Host '(Restore it afterwards with:  .\Restore.ps1 -File "<Quarantine>\<sha8>_filegate-selftest-$stamp.ps1.quarantined")'
+    Write-Host '(Afterwards, delete it from Quarantine\ or try a restore with:  .\Restore.ps1)'
 }
 
 Write-Host ''

@@ -281,7 +281,7 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
             quarantinedPath = $dest; image = $image; sidecar = $sidecar
             aclLocked = $aclOk
             # static text only: a pasteable line containing the attacker-chosen filename is the #1 injection (re-review S1)
-            restore = 'elevated: .\Restore.ps1 -File <quarantinedPath>'
+            restore = 'elevated: .\Restore.ps1 (pick from list)'
         }
         return $true
     } catch {
