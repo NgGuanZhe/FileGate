@@ -343,6 +343,7 @@ function Start-VtUpload([string]$path, [string]$sha256) {
             try {
                 # -q FIRST: never read a _curlrc/.curlrc - this curl runs elevated and %APPDATA%/%HOME%
                 # are user-writable (a planted config could add a proxy, dump the API key, or write files)
+                # --fail-with-body needs curl 7.76+ (Win11 / patched Win10); older curl just fails the upload -> deferred
                 $out = & "$env:SystemRoot\System32\curl.exe" -q -s -S --connect-timeout 20 --max-time 300 `
                     --fail-with-body -X POST `
                     -H "@$hdrFile" `

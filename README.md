@@ -32,7 +32,7 @@ Sysmon driver (Microsoft, kernel-level)
       mark-of-the-web writes (15) that catch browser downloads, and new PE files (29,
       exe/dll by content, any extension - catches DLL sideloads and temp-name downloads).
       ~zero CPU: filtering happens in the kernel.
-Watcher.ps1 (PowerShell, starts at logon, ~5 s poll)
+Watcher.ps1 (PowerShell, starts at logon, ~3 s poll)
    ├─ tails the Sysmon event log (catches up after sleep/restart - 64 MB buffer)
    ├─ waits until no program is still writing the file (2-hour torrents are safe),
    │  and follows download-manager renames (setup.exe.!qB -> setup.exe); a file that keeps
@@ -235,7 +235,7 @@ mechanisms. Planned after the core gate has run stable.
   `curl` is called with `-q` so a user-writable `_curlrc` can't alter the elevated upload.
 - The FileGate app runs unelevated and only reads `Logs\` (the watcher writes `status.json`
   there because users can't list `Quarantine\`). Its Restore button starts `Restore.ps1`
-  through the Windows admin prompt and passes only an 8-hex-character id, never a filename.
+  through the Windows admin prompt and passes only a 16-hex-character id, never a filename.
 - Quarantine is *move + strip inheritance + admins-only* — not encryption. An
   administrator can restore anything (via `Restore.ps1`); that's the point.
 - Sysmon runs as a boot-start kernel driver — standard Microsoft Sysinternals

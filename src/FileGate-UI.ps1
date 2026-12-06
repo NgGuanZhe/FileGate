@@ -165,7 +165,7 @@ function Update-View {
         $ui.BannerSub.Text = 'Microsoft Defender real-time protection is ' + $(if ($st.defenderRtp -eq $false) { 'off' } else { 'not confirmed' }) + '. FileGate is a second gate, not a replacement.'
     } elseif ($st.sysmon -eq $false -or $st.yara -eq $false) {
         $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'Protected - with a warning'
-        $ui.BannerSub.Text = $(if ($st.sysmon -eq $false) { 'Sysmon (the file sensor) is not running - new files are not being seen. Re-run Setup.' } else { 'YARA rules are missing - only VirusTotal is checking files. Re-run Setup.' })
+        $ui.BannerSub.Text = $(if ($st.sysmon -eq $false) { 'Sysmon (the file sensor) is not running - new files are not being seen. Re-run Setup.' } else { 'YARA''s last scan failed - only VirusTotal is checking files. A very large file (e.g. an ISO) can time out; this clears on the next scan. If it stays, re-run Setup.' })
     } else {
         $ui.Banner.Background = '#2E7D32'; $ui.BannerTitle.Text = 'You are protected'
         $ui.BannerSub.Text = 'FileGate is watching new files across the whole computer.'

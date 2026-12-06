@@ -2,7 +2,7 @@
 # Run from an ELEVATED PowerShell:
 #   & "$env:ProgramFiles\FileGate\Restore.ps1"                 # pick from a numbered list
 #   & "$env:ProgramFiles\FileGate\Restore.ps1" -File <path>     # or name one directly
-#   Restore.ps1 -Id <8 hex> -Yes      # used by the FileGate app's Restore button (UAC prompt = the confirmation)
+#   Restore.ps1 -Id <16 hex> -Yes      # used by the FileGate app's Restore button (UAC prompt = the confirmation)
 #
 # Safety model: the elevated step NEVER writes outside the admin-only FileGate folder.
 # The file is unlocked into <install>\Restored\ (readable by users) and YOU copy it to
