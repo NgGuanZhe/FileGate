@@ -1,6 +1,7 @@
 <!--
   FileGate Sysmon sensor config.
-  Logs ONLY: FileCreate (Event 11) + FileCreateStreamHash (Event 15), risky extensions.
+  Logs ONLY: FileCreate (Event 11, risky extensions), FileCreateStreamHash (Event 15,
+  mark-of-the-web) and FileExecutableDetected (Event 29, new PE files outside admin-only dirs).
   Every other event type is silenced with an empty include rule
   (Sysmon logs event types that have no rules in full — empty include = log nothing).
 
@@ -12,7 +13,7 @@
   Update:   Sysmon64.exe -c sysmon-filegate.xml
   Uninstall: Sysmon64.exe -u force
 -->
-<Sysmon schemaversion="4.82">
+<Sysmon schemaversion="4.90">
   <EventFiltering>
     <RuleGroup name="FileGate risky extensions" groupRelation="or">
       <FileCreate onmatch="include">
@@ -35,6 +36,15 @@
         <TargetFilename condition="end with">.jar</TargetFilename>
         <TargetFilename condition="end with">.iso</TargetFilename>
         <TargetFilename condition="end with">.reg</TargetFilename>
+        <TargetFilename condition="end with">.chm</TargetFilename>
+        <TargetFilename condition="end with">.msix</TargetFilename>
+        <TargetFilename condition="end with">.appx</TargetFilename>
+        <TargetFilename condition="end with">.vhd</TargetFilename>
+        <TargetFilename condition="end with">.vhdx</TargetFilename>
+        <!-- download-manager temp names: written as setup.exe.!qB, then RENAMED (no Event 11 on
+             rename). The watcher tracks the temp name and follows it to the final name. -->
+        <TargetFilename condition="end with">.!qB</TargetFilename>
+        <TargetFilename condition="end with">.part</TargetFilename>
       </FileCreate>
       <!-- Event 15's TargetFilename is the path INCLUDING the stream name
            ("...\setup.exe:Zone.Identifier"), so an extension filter can never match.
@@ -44,6 +54,18 @@
       <FileCreateStreamHash onmatch="include">
         <TargetFilename condition="end with">:Zone.Identifier</TargetFilename>
       </FileCreateStreamHash>
+    </RuleGroup>
+    <!-- Event 29: Sysmon detected a new PE (exe/dll) by its header, whatever the extension -
+         catches .dll sideloads next to cracks and PE files hidden under temp names.
+         Admin-only locations are excluded (writing there already needs admin; Windows Update
+         and installers would flood the log). -->
+    <RuleGroup name="FileGate new executables" groupRelation="or">
+      <FileExecutableDetected onmatch="exclude">
+        <TargetFilename condition="begin with">C:\Windows\</TargetFilename>
+        <TargetFilename condition="begin with">C:\Program Files\</TargetFilename>
+        <TargetFilename condition="begin with">C:\Program Files (x86)\</TargetFilename>
+        <TargetFilename condition="begin with">C:\ProgramData\Microsoft\Windows Defender\</TargetFilename>
+      </FileExecutableDetected>
     </RuleGroup>
     <!-- Silence everything else: empty include = this event type is never logged. -->
     <ProcessCreate onmatch="include"/>
@@ -65,6 +87,5 @@
     <FileDeleteDetected onmatch="include"/>
     <FileBlockExecutable onmatch="include"/>
     <FileBlockShredding onmatch="include"/>
-    <FileExecutableDetected onmatch="include"/>
   </EventFiltering>
 </Sysmon>

@@ -1,23 +1,26 @@
 # FileGate Setup - install, update rules, or repair. Idempotent: safe to rerun.
-# Run from an ELEVATED PowerShell:
+# Run from an ELEVATED PowerShell, in the cloned repo:
 #   cd C:\Tools\FileGate ; .\Setup.ps1
 # Update YARA rules only (monthly):
 #   .\Setup.ps1 -UpdateRules
 # Requires: Windows 10 or 11 (Home or Pro), PowerShell 5.1+, internet.
+#
+# The repo is SOURCE only. Setup INSTALLS to C:\Program Files\FileGate, which Windows already
+# protects (users read-only, no rename/delete of the folder or its parent). The elevated
+# watcher must never run from a location unelevated code can rename or rewrite - a user
+# folder like C:\Tools can be renamed away and recreated (third review 1.5b).
 # Downloads at install time (nothing binary is committed to the repo):
 #   - Sysmon (Microsoft Sysinternals; Win11+ = current, Win10 = archived build) - Microsoft-signature-checked
 #   - yara64.exe / yarac64.exe (VirusTotal official release, pinned tag, TLS, zip hash printed)
-#   - YARA Forge rule packs (weekly releases)
-# rev 2 (post-review): admin-only ACLs on the install dir, exact-signature check,
-# pinned YARA URL, staging inside the admin-only dir (never %TEMP%), native-call
-# stderr/exit-code handling, no task ExecutionTimeLimit, unique self-test.
+#   - YARA Forge core rule pack (weekly releases)
 
 #Requires -Version 5.1
 param([switch]$UpdateRules)
 
 $ErrorActionPreference = 'Stop'
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $Root
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # stock Win10 PS 5.1 defaults below GitHub's minimum
+$Src  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Root = Join-Path $env:ProgramFiles 'FileGate'
 
 # --- must be elevated
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -45,7 +48,7 @@ function Invoke-Native([string]$exe, [string[]]$argList) {
 }
 
 function New-Stage {
-    # staging INSIDE the admin-only repo dir (never %TEMP%, which unelevated code can watch) (SE-7)
+    # staging INSIDE the protected install dir (never %TEMP%, which unelevated code can watch) (SE-7)
     $stage = Join-Path $Root ('.stage-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     return $stage
@@ -53,12 +56,20 @@ function New-Stage {
 
 function Remove-Stage([string]$stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 
-Write-Host "== FileGate Setup (rev 2) ==" -ForegroundColor Cyan
+Write-Host "== FileGate Setup (rev 3) - installing to $Root ==" -ForegroundColor Cyan
 
-# ---------------------------------------------------------------- folders + config
+# ---------------------------------------------------------------- install files + folders + config
 if (-not $UpdateRules) {
-    foreach ($d in @('bin', 'rules', 'tests', 'Logs', 'Quarantine')) {
-        if (-not (Test-Path (Join-Path $Root $d))) { New-Item -ItemType Directory -Path (Join-Path $Root $d) -Force | Out-Null }
+    foreach ($d in @('', 'bin', 'rules', 'Logs', 'Quarantine', 'Restored')) {
+        $p = Join-Path $Root $d
+        if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
+    }
+    # copy the program files from the repo (refreshed on every Setup run)
+    if ($Src -ne $Root) {
+        foreach ($f in @('Watcher.ps1', 'Restore.ps1', 'sysmon-filegate.xml', 'config.example.json', 'rules\local-test.yar')) {
+            Copy-Item -LiteralPath (Join-Path $Src $f) -Destination (Join-Path $Root $f) -Force
+        }
+        Write-Host "Program files copied to $Root." -ForegroundColor Green
     }
     if (-not (Test-Path (Join-Path $Root 'config.json'))) {
         Copy-Item (Join-Path $Root 'config.example.json') (Join-Path $Root 'config.json')
@@ -67,26 +78,20 @@ if (-not $UpdateRules) {
         Write-Host 'config.json exists - kept (never clobbered).' -ForegroundColor DarkGray
     }
 
-    # ---------------------------------------------------------------- ACL hardening (aud #2 / ag #4 / R3)
-    # C:\ inherits 'Authenticated Users: Modify' - the elevated watcher must not run code that
-    # unelevated malware can rewrite. Strip inheritance; Administrators + SYSTEM only.
-    # AND move ownership off the user: an owner implicitly holds WRITE_DAC even when the DACL
-    # says admins-only, so a user-owned folder stays user-rewritable. (re-review R3)
-    # The PARENT's owner could grant itself delete-child on C:\Tools, rename FileGate away, and
-    # recreate it with a malicious Watcher.ps1 at the task's path. Changing the parent's OWNER
-    # closes that (inherited Modify has no WRITE_DAC / DELETE_CHILD) without stripping its
-    # inheritance, which would lock the user out of every sibling folder under C:\Tools.
-    # Never touch a drive root (C:\ is owned by TrustedInstaller/SYSTEM).
-    $parent = Split-Path -Parent $Root
-    if ($parent -and (Test-Path $parent) -and ([IO.Path]::GetPathRoot($parent) -ne $parent.TrimEnd('\') + '\')) {
-        & icacls.exe $parent /setowner '*S-1-5-32-544' | Out-Null
-        if ($LASTEXITCODE -ne 0) { Write-Host "WARN: could not set parent owner on $parent (exit $LASTEXITCODE)" -ForegroundColor Yellow }
-    }
-    & icacls.exe $Root /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "could not harden ACLs on $Root (exit $LASTEXITCODE)" }
+    # ---------------------------------------------------------------- ACLs
+    # Install dir: Administrators + SYSTEM full, Users read+execute (Explorer can open Restored\ and
+    # Logs\), owned by Administrators. Secrets and malware get no user access at all:
+    #   config.json (VT API key), Quarantine\ (the files FileGate judged malicious).
+    & icacls.exe $Root /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "could not set ACLs on $Root (exit $LASTEXITCODE)" }
     & icacls.exe $Root /setowner '*S-1-5-32-544' /T /C | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not set owner on $Root tree (exit $LASTEXITCODE)" }
-    Write-Host "ACLs hardened: $parent + $Root are Administrators + SYSTEM only, owned by Administrators." -ForegroundColor Green
+    foreach ($p in @((Join-Path $Root 'config.json'), (Join-Path $Root 'Quarantine'))) {
+        $inh = if (Test-Path $p -PathType Container) { '(OI)(CI)' } else { '' }
+        & icacls.exe $p /inheritance:r /grant "*S-1-5-32-544:${inh}F" /grant "*S-1-5-18:${inh}F" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "could not lock $p (exit $LASTEXITCODE)" }
+    }
+    Write-Host 'ACLs set: users read-only; config.json + Quarantine admin-only; owner Administrators.' -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------- Sysmon
@@ -163,40 +168,30 @@ if (-not $UpdateRules) {
 }
 
 # ---------------------------------------------------------------- YARA Forge rules (also runs with -UpdateRules)
-Write-Host 'Downloading YARA Forge rule packs (core + extended)...' -ForegroundColor Cyan
-foreach ($tier in @('core', 'extended')) {
-    $stage = New-Stage
-    try {
-        $zip = Join-Path $stage 'dl.zip'
-        Get-FileFromWeb "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-$tier.zip" $zip
-        Expand-Archive $zip (Join-Path $stage 'x') -Force
-        $yar = Get-ChildItem (Join-Path $stage 'x') -Recurse -Filter '*.yar' | Select-Object -First 1
-        if (-not $yar) { throw "no .yar found in forge $tier zip" }
-        Copy-Item -LiteralPath $yar.FullName (Join-Path $Root "rules\forge-$tier.yar") -Force
-    } finally { Remove-Stage $stage }
-}
+# core pack only: the watcher scans with core.bin (extended was compiled but never used)
+Write-Host 'Downloading YARA Forge core rule pack...' -ForegroundColor Cyan
+$stage = New-Stage
+try {
+    $zip = Join-Path $stage 'dl.zip'
+    Get-FileFromWeb 'https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip' $zip
+    Expand-Archive $zip (Join-Path $stage 'x') -Force
+    $yar = Get-ChildItem (Join-Path $stage 'x') -Recurse -Filter '*.yar' | Select-Object -First 1
+    if (-not $yar) { throw 'no .yar found in forge core zip' }
+    Copy-Item -LiteralPath $yar.FullName (Join-Path $Root 'rules\forge-core.yar') -Force
+} finally { Remove-Stage $stage }
 
-# compile: forge + local test rules -> core.bin; extended -> extended.bin
-Write-Host 'Compiling rule packs...' -ForegroundColor Cyan
+Write-Host 'Compiling rules...' -ForegroundColor Cyan
 $yarac = Join-Path $Root 'bin\yarac64.exe'
 if (-not (Test-Path $yarac)) { throw 'yarac64.exe missing - run full setup first' }
-
-# ponytail: local test rules compiled into core.bin only (they gate the self-test path)
+# ponytail: local test rules compiled into core.bin (they gate the self-test path)
 $rc = Invoke-Native $yarac @((Join-Path $Root 'rules\forge-core.yar'), (Join-Path $Root 'rules\local-test.yar'), (Join-Path $Root 'rules\core.tmp.bin'))
 if ($rc -ne 0 -or -not (Test-Path (Join-Path $Root 'rules\core.tmp.bin'))) {
     Remove-Item (Join-Path $Root 'rules\core.tmp.bin') -Force -ErrorAction SilentlyContinue
     throw 'core rules failed to compile - previous core.bin (if any) kept'
 }
 Move-Item (Join-Path $Root 'rules\core.tmp.bin') (Join-Path $Root 'rules\core.bin') -Force
-
-$rc = Invoke-Native $yarac @((Join-Path $Root 'rules\forge-extended.yar'), (Join-Path $Root 'rules\extended.tmp.bin'))
-if ($rc -ne 0 -or -not (Test-Path (Join-Path $Root 'rules\extended.tmp.bin'))) {
-    Remove-Item (Join-Path $Root 'rules\extended.tmp.bin') -Force -ErrorAction SilentlyContinue
-    Write-Host 'WARN: extended pack failed to compile - FileGate works with core only.' -ForegroundColor Yellow
-} else {
-    Move-Item (Join-Path $Root 'rules\extended.tmp.bin') (Join-Path $Root 'rules\extended.bin') -Force
-}
-Write-Host 'Rule packs compiled (core + local test rules -> core.bin).' -ForegroundColor Green
+Remove-Item (Join-Path $Root 'rules\extended.bin'), (Join-Path $Root 'rules\forge-extended.yar') -Force -ErrorAction SilentlyContinue
+Write-Host 'Rules compiled (YARA Forge core + local test rules -> core.bin).' -ForegroundColor Green
 
 # ---------------------------------------------------------------- VT key prompt
 if (-not $UpdateRules) {
@@ -207,12 +202,23 @@ if (-not $UpdateRules) {
         Write-Host 'VirusTotal API key (free at https://www.virustotal.com/gui/my-apikey).' -ForegroundColor Cyan
         Write-Host 'Free tier: 4 requests/min, 500/day. Empty = YARA-only mode (still useful).' -ForegroundColor DarkGray
         $key = (Read-Host 'Paste API key (or press Enter to skip)').Trim()
+        # same shape check the watcher applies - a bad key would make the watcher refuse to start
+        while ($key -and $key -notmatch '^[A-Za-z0-9]{20,}[A-Za-z0-9_-]*$') {
+            $key = (Read-Host 'That does not look like a VT API key (letters/digits, 64 chars). Paste again, or Enter to skip').Trim()
+        }
         if ($key) { $cfg.vt_api_key = $key; $cfg | ConvertTo-Json -Depth 5 | Set-Content $cfgPath -Encoding UTF8 }
     } else { Write-Host 'VT key already configured.' -ForegroundColor DarkGray }
 }
 
-# ---------------------------------------------------------------- Defender quarantine exclusion
+# ---------------------------------------------------------------- Defender
 if (-not $UpdateRules) {
+    try {
+        if (-not (Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled) {
+            Write-Host 'WARN: Microsoft Defender real-time protection is OFF. FileGate is a second gate, not a replacement -' -ForegroundColor Yellow
+            Write-Host '      turn it on in Windows Security (a leftover third-party antivirus may be keeping it passive).' -ForegroundColor Yellow
+        } else { Write-Host 'Defender real-time protection is on.' -ForegroundColor Green }
+    } catch { Write-Host 'WARN: could not read Defender status.' -ForegroundColor Yellow }
+
     $quar = Join-Path $Root 'Quarantine'
     try {
         $prefs = Get-MpPreference -ErrorAction SilentlyContinue
@@ -256,9 +262,9 @@ if (-not $UpdateRules) {
     Write-Host ''
     Write-Host "Self-test: created $testPath" -ForegroundColor Cyan
     Write-Host 'Expect a quarantine toast + the file moving to Quarantine\ within ~30 s.'
-    Write-Host '(Afterwards, delete it from Quarantine\ or try a restore with:  .\Restore.ps1)'
+    Write-Host "(Afterwards, delete it from $Root\Quarantine or try a restore with:  & `"$Root\Restore.ps1`")"
 }
 
 Write-Host ''
-Write-Host 'Setup complete. Logs: Logs\filegate-YYYYMMDD.jsonl' -ForegroundColor Cyan
+Write-Host "Setup complete. Installed to $Root. Logs: $Root\Logs\filegate-YYYYMMDD.jsonl" -ForegroundColor Cyan
 if ($UpdateRules) { Write-Host 'Rules updated. No restart needed - the watcher loads core.bin per scan.' }

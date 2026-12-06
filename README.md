@@ -8,7 +8,9 @@ ProgramData — FileGate checks it automatically:
    community rule packs — known malware families get quarantined immediately.
 2. **VirusTotal cloud** (hash lookup, private; unknown executables uploaded) — if 3+
    engines flag it *and* they mostly call it actual malware (Trojan/Stealer/Backdoor...),
-   it gets quarantined.
+   it gets quarantined. If 2+ engines name a stealer, ransomware, backdoor, RAT or spyware
+   it is quarantined **even when most engines call it a HackTool** (a crack with a bundled
+   stealer) — restore it if you trust it.
 
 **Quarantined** = moved to `Quarantine\`, locked to Administrators-only, renamed so it
 can't be double-clicked, toast notification shown, targeted Defender scan of the source
@@ -27,11 +29,13 @@ second gate, not the first.
 ```
 Sysmon driver (Microsoft, kernel-level)
    └─ logs ONLY: file-create events (11) for risky extensions, everywhere including USB,
-      plus mark-of-the-web writes (15) that catch browser downloads.
+      mark-of-the-web writes (15) that catch browser downloads, and new PE files (29,
+      exe/dll by content, any extension - catches DLL sideloads and temp-name downloads).
       ~zero CPU: filtering happens in the kernel.
 Watcher.ps1 (PowerShell, starts at logon, ~5 s poll)
    ├─ tails the Sysmon event log (catches up after sleep/restart - 64 MB buffer)
-   ├─ waits for size AND last-write-time to settle (torrent mid-downloads are safe)
+   ├─ waits until no program is still writing the file (2-hour torrents are safe),
+   │  and follows download-manager renames (setup.exe.!qB -> setup.exe)
    ├─ YARA scan  → malware-family hit?  → QUARANTINE
    ├─ VT lookup  → 3+ engines + malware-class names? → QUARANTINE
    │              mostly HackTool/PUP names? → log only
@@ -41,10 +45,22 @@ Watcher.ps1 (PowerShell, starts at logon, ~5 s poll)
 - Whole-computer coverage, all filesystems (Event 11) **plus** browser downloads, which
   arrive as temp-then-rename (Event 15 fires on the final path with the mark-of-the-web).
 - Process attribution: the log records which program created every file.
-- VirusTotal free-tier respected: 4 requests/min, 450/day cap, uploads only for
-  executable extensions ≤32 MB. No key = YARA-only mode (still useful).
-- Privacy: hash lookups and YARA are private. Only unknown *executables* are uploaded
-  (config: `upload_enabled`). Never upload personal files — the extension list prevents it.
+- VirusTotal free-tier respected (4 requests/min, 450/day cap). YARA checks **every** gated
+  file; VT quota is spent on what matters:
+
+  | File | YARA | VirusTotal |
+  |---|---|---|
+  | Anything downloaded (mark-of-the-web) | ✓ | ✓ |
+  | Unsigned executable / DLL (cracks, sideloads) | ✓ | ✓ |
+  | Script outside dev/app-update folders (Startup, Temp, Desktop, ProgramData, USB...) | ✓ | ✓ |
+  | Script inside `node_modules`, `site-packages`, VS Code extensions, app-update folders | ✓ | — |
+  | Validly signed executable that was not downloaded (app/Windows updates) | ✓ | — |
+
+  A known-malware hash seen again (second copy, re-extracted zip) is quarantined instantly
+  with no VT lookup. When VT is offline or the quota is spent, files wait in a retry queue.
+  No key = YARA-only mode (still useful).
+- Privacy: hash lookups and YARA are private. Only unknown *executables* and downloaded
+  files are uploaded (config: `upload_enabled`); your own local scripts never are.
 
 ## Install (any Windows 10/11 laptop, Home or Pro)
 
@@ -58,8 +74,13 @@ cd C:\Tools\FileGate
 .\Setup.ps1
 ```
 
+The clone is just the **source**. Setup installs the program to
+`C:\Program Files\FileGate` — a location Windows already protects, so unelevated malware
+cannot rewrite, rename or replace the watcher that runs elevated. To update FileGate later:
+`git pull` in the clone, then re-run `.\Setup.ps1`.
+
 That is the whole install. Setup downloads everything else at install time (Sysmon with
-our config, official YARA binaries, the weekly YARA Forge packs), compiles the rule
+our config, official YARA binaries, the weekly YARA Forge core pack), compiles the rule
 packs, registers a logon scheduled task, and drops a harmless self-test file to prove
 the pipeline end-to-end. Nothing binary is committed to the repo.
 
@@ -80,18 +101,19 @@ installed, Defender sits passive. When the subscription lapses:
 | Question | Answer |
 |---|---|
 | How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |
-| Something got quarantined. Now what? | From an elevated PowerShell in `C:\Tools\FileGate`: `.\Restore.ps1` — it lists quarantined files with the reason; pick a number. The file is unlocked into `C:\Tools\FileGate\Restored\`; then, from a **normal** window or File Explorer, copy it wherever you want (the script prints where it came from). FileGate won't re-quarantine it (verdict cached by hash). The admin step never writes outside the FileGate folder, so a junction planted in a user folder can't redirect it. |
+| Something got quarantined. Now what? | From an elevated PowerShell: `& "$env:ProgramFiles\FileGate\Restore.ps1"` — it lists quarantined files with the reason; pick a number. The file is unlocked into `C:\Program Files\FileGate\Restored\`; then, from a **normal** window or File Explorer, copy it wherever you want (the script prints where it came from). Its hash is allowlisted, so FileGate won't quarantine your copy again. The admin step never writes outside the FileGate folder, so a junction planted in a user folder can't redirect it. |
 | False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, `Restore.ps1` puts it back. |
-| Keeping rules current | Monthly: `.\Setup.ps1 -UpdateRules` (re-downloads YARA Forge weekly packs + recompiles). |
-| Did anything happen today? | `Get-Content C:\Tools\FileGate\Logs\filegate-<today>.jsonl` — every decision is one line. |
+| Keeping rules current | Monthly, in the clone: `.\Setup.ps1 -UpdateRules` (re-downloads the YARA Forge core pack + recompiles). |
+| Did anything happen today? | `Get-Content "$env:ProgramFiles\FileGate\Logs\filegate-<today>.jsonl"` — every decision is one line (no admin needed to read logs). |
 
 ## Uninstall
 
 ```powershell
-& C:\Tools\FileGate\bin\Sysmon64.exe -u force      # removes the Sysmon driver+service
+& "$env:ProgramFiles\FileGate\bin\Sysmon64.exe" -u force   # removes the Sysmon driver+service
 Unregister-ScheduledTask -TaskName FileGate -Confirm:$false
-Remove-MpPreference -ExclusionPath C:\Tools\FileGate\Quarantine
-# optionally delete C:\Tools\FileGate entirely
+Remove-MpPreference -ExclusionPath "$env:ProgramFiles\FileGate\Quarantine"
+Remove-Item "$env:ProgramFiles\FileGate" -Recurse -Force    # program, logs, quarantine
+# the C:\Tools\FileGate clone is just source - delete it whenever you like
 ```
 
 ## Verified on
@@ -111,12 +133,16 @@ mechanisms. Planned after the core gate has run stable.
 
 ## Security notes for reviewers
 
-- `Quarantine\` is excluded from Defender (so our verdicts stay inspectable and
-  restores are possible). The entire FileGate folder is locked to Administrators +
-  SYSTEM by Setup (it runs elevated, so unelevated malware cannot rewrite the scripts
-  or stage payloads), and quarantined files additionally have ownership moved to
-  Administrators so the downloading user cannot re-grant access from unelevated code.
-  If you'd rather Defender delete quarantined files, remove the exclusion.
+- The watcher runs elevated, so it runs from `C:\Program Files\FileGate`: Administrators +
+  SYSTEM full control, Users read-only, owned by Administrators. Unelevated code cannot
+  rewrite the scripts, stage payloads, or rename the folder (or its parent) away.
+  `config.json` (VT key) and `Quarantine\` are Administrators + SYSTEM only.
+- `Quarantine\` is excluded from Defender (so our verdicts stay inspectable and restores
+  are possible). Quarantined files have ownership moved to Administrators so the
+  downloading user cannot re-grant access from unelevated code. The quarantine move refuses
+  paths that pass through a junction/symlink and re-hashes the moved file, so a file swapped
+  after detection is put back instead of quarantined. If you'd rather Defender delete
+  quarantined files, remove the exclusion.
 - Quarantine is *move + strip inheritance + admins-only* — not encryption. An
   administrator can restore anything (via `Restore.ps1`); that's the point.
 - Sysmon runs as a boot-start kernel driver — standard Microsoft Sysinternals

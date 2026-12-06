@@ -4,10 +4,15 @@
   "vt_daily_cap": 450,
   "vt_min_interval_sec": 16,
   "upload_enabled": true,
-  "upload_extensions": [".exe", ".msi", ".scr", ".com", ".pif", ".cpl", ".iso", ".jar"],
-  "gated_extensions": [".exe", ".msi", ".scr", ".com", ".pif", ".cpl", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".lnk", ".jar", ".iso", ".reg"],
+  "upload_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".iso", ".jar", ".msix", ".appx"],
+  "gated_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".lnk", ".jar", ".iso", ".reg", ".chm", ".msix", ".appx", ".vhd", ".vhdx"],
+  "executable_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".sys", ".ocx", ".msix", ".appx"],
+  "incomplete_suffixes": [".!qb", ".part", ".crdownload", ".partial", ".download"],
+  "vt_script_skip_paths": ["\\node_modules\\", "\\site-packages\\", "\\.vscode\\extensions\\", "\\appdata\\local\\programs\\", "\\appdata\\roaming\\npm\\"],
   "yara_logonly_name_tokens": ["HACKTOOL", "HKTL", "PUA", "PUP", "KEYGEN", "KMS", "ACTIVATOR"],
-  "yara_malware_name_tokens": ["MALWARE", "TROJAN", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE", "WIPER", "IMPLANT", "LOADER"],
-  "vt_malware_class_tokens": ["TROJAN", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "MINER", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE"],
-  "vt_nuisance_class_tokens": ["HACKTOOL", "RISKTOOL", "NOT-A-VIRUS", "NOTAVIRUS", "PUA", "PUP", "KEYGEN", "KMS", "ADWARE"]
+  "yara_malware_name_tokens": ["MALWARE", "TROJAN", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE", "WIPER", "IMPLANT", "LOADER", "RAT"],
+  "vt_malware_class_tokens": ["TROJAN", "TROJ", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "MINER", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE", "MALWARE", "RAT", "PSW", "KEYLOGGER", "SPY"],
+  "vt_nuisance_class_tokens": ["HACKTOOL", "RISKTOOL", "NOT-A-VIRUS", "NOTAVIRUS", "PUA", "PUP", "KEYGEN", "KMS", "ADWARE"],
+  "vt_high_signal_tokens": ["STEALER", "RANSOM", "BACKDOOR", "RAT", "SPYWARE", "KEYLOGGER", "PSW"],
+  "vt_high_signal_min": 2
 }
