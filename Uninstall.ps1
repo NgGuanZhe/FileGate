@@ -7,7 +7,12 @@
 $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
 $ErrorActionPreference = 'Continue'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (or use Settings -> Apps -> FileGate -> Uninstall).' -ForegroundColor Red; exit 1 }
+if (-not $isAdmin) {
+    # Settings -> Apps starts this unelevated (powershell.exe is asInvoker): re-launch with the admin prompt
+    Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs `
+        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+    exit 0
+}
 
 $Root = Join-Path $env:ProgramFiles 'FileGate'
 Write-Host "This removes FileGate, Sysmon and everything in $Root - including quarantined files and logs." -ForegroundColor Yellow

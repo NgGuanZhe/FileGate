@@ -276,7 +276,7 @@ if (-not $UpdateRules) {
     $sh.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`""
     $sh.IconLocation = "$env:SystemRoot\System32\shell32.dll,47"
     $sh.Description = 'FileGate - status, activity and quarantine'
-    $sh.WorkingDirectory = $Root
+    $sh.WorkingDirectory = $env:SystemRoot   # an open window must not hold the install dir (uninstall)
     $sh.Save()
     # Settings -> Apps entry with a normal Uninstall button
     $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate'

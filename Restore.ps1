@@ -22,15 +22,22 @@ $ErrorActionPreference = 'Stop'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (right-click -> Run as administrator).' -ForegroundColor Red; exit 1 }
 
+function Get-QuarId([string]$name) {
+    # id the app passes to Restore.ps1: 16 hex chars of SHA-256 over the quarantined FILE NAME.
+    # Unique per entry (two copies of one file share a content-hash prefix), and pure hex on a command line.
+    $b = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($name.ToLower()))
+    return (-join ($b[0..7] | ForEach-Object { $_.ToString('x2') }))
+}
+
 $Root       = Split-Path -Parent $MyInvocation.MyCommand.Path
 $QuarDir    = Join-Path $Root 'Quarantine'
 $RestoreDir = Join-Path $Root 'Restored'
 
 # ---------------------------------------------------------------- pick a file
 if ($Id) {
-    # the app passes only the sha256 prefix shown in its list - never a filename (no quoting/injection)
-    if ($Id -notmatch '^[0-9a-f]{8}$') { Write-Host "Bad id: $Id" -ForegroundColor Red; exit 1 }
-    $m = @(Get-ChildItem -LiteralPath $QuarDir -Filter "$Id`_*.quarantined" -ErrorAction SilentlyContinue)
+    # the app passes only the hex id shown in its list - never a filename (no quoting/injection)
+    if ($Id -notmatch '^[0-9a-f]{16}$') { Write-Host "Bad id: $Id" -ForegroundColor Red; exit 1 }
+    $m = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -ErrorAction SilentlyContinue | Where-Object { (Get-QuarId $_.Name) -eq $Id })
     if ($m.Count -ne 1) { Write-Host "Expected one quarantined file for id $Id, found $($m.Count)" -ForegroundColor Red; exit 1 }
     $File = $m[0].FullName
 }
@@ -94,6 +101,14 @@ Move-Item -LiteralPath $File -Destination $dest
 & "$env:SystemRoot\System32\icacls.exe" $dest /reset | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "WARN: could not reset permissions on the released file (exit $LASTEXITCODE)." -ForegroundColor Yellow }
 Remove-Item -LiteralPath $sidecar -Force -ErrorAction SilentlyContinue
+# drop it from the app's status.json now (the watcher only rewrites it every 30 s)
+$stPath = Join-Path $Root 'Logs\status.json'
+try {
+    $st = Get-Content -LiteralPath $stPath -Raw | ConvertFrom-Json
+    $rid = Get-QuarId (Split-Path $File -Leaf)
+    $st.quarantine = @($st.quarantine | Where-Object { $_.id -ne $rid })
+    $st | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stPath -Encoding UTF8
+} catch { }
 
 # allowlist the hash: the copy you make next must not be re-quarantined as "known malware"
 $sha = [string](Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLower()

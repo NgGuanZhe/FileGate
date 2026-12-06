@@ -165,6 +165,15 @@ function Test-WriterFree([string]$p) {
     try { $s = [IO.File]::Open($p, 'Open', 'Read', 'Read'); $s.Dispose(); return $true } catch { return $false }
 }
 
+function Get-ReparseTag([string]$p) {
+    # NTFS reparse tag via in-box fsutil (no Add-Type: compiling C# would write a DLL to %TEMP%,
+    # which an elevated process must not load). First 0x######## in the output = the tag; locale-proof.
+    $o = & "$env:SystemRoot\System32\fsutil.exe" reparsepoint query $p 2>$null
+    $m = [regex]::Match(($o -join "`n"), '0x([0-9a-fA-F]{8})')
+    if ($m.Success) { return [Convert]::ToUInt32($m.Groups[1].Value, 16) }
+    return $null
+}
+
 function Test-ReparseFree([string]$p) {
     # $true when neither the file nor any parent directory is a junction / symlink / mount point.
     # Only these REDIRECT a path. OneDrive folders and files are reparse points too (cloud-file tag)
@@ -173,7 +182,14 @@ function Test-ReparseFree([string]$p) {
     while ($cur) {
         try {
             $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
-            if ($item.LinkType -eq 'Junction' -or $item.LinkType -eq 'SymbolicLink') { return $false }
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                if ($item.LinkType -eq 'Junction' -or $item.LinkType -eq 'SymbolicLink') { return $false }
+                # LinkType misses some redirects (e.g. a junction to \??\Volume{GUID}\...). Ask the tag:
+                # name-surrogate bit 0x20000000 = redirects (junction 0xA0000003, symlink 0xA000000C);
+                # OneDrive cloud tags (0x9000701a) have it clear. Unreadable tag -> treat as a link.
+                $tag = Get-ReparseTag $cur
+                if ($null -eq $tag -or ($tag -band 0x20000000)) { return $false }
+            }
         } catch { return $false }
         $parent = Split-Path -Parent $cur
         if (-not $parent -or $parent -eq $cur) { break }
@@ -400,6 +416,7 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
             quarantinedPath = $dest
             image           = $image
         } | ConvertTo-Json | Set-Content -LiteralPath $sidecar -Encoding UTF8
+        $script:statusTicks = 0   # refresh the app's status on the next loop, not up to 30 s later
         Send-Toast 'FileGate quarantined a file' "$leaf - $reason"
         Write-Log 'warn' "QUARANTINED: $path" @{
             verdict = 'quarantined'; sha256 = $sha256; reason = $reason
@@ -655,6 +672,13 @@ function Poll-VtAnalyses {
 }
 
 # ---------------------------------------------------------------- status for the FileGate app
+function Get-QuarId([string]$name) {
+    # id the app passes to Restore.ps1: 16 hex chars of SHA-256 over the quarantined FILE NAME.
+    # Unique per entry (two copies of one file share a content-hash prefix), and pure hex on a command line.
+    $b = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($name.ToLower()))
+    return (-join ($b[0..7] | ForEach-Object { $_.ToString('x2') }))
+}
+
 function Write-Status {
     # Logs\status.json: read by the unelevated FileGate window (it cannot list the admin-only
     # Quarantine\ itself). Single writer = this elevated watcher; the window only reads.
@@ -669,7 +693,7 @@ function Write-Status {
             $m = $null
             try { $m = Get-Content -LiteralPath ($_.FullName + '.json') -Raw | ConvertFrom-Json } catch { }
             [ordered]@{
-                id           = $_.Name.Substring(0, 8)      # sha256 prefix: the ONLY thing the app passes to Restore.ps1
+                id           = Get-QuarId $_.Name             # the ONLY thing the app passes to Restore.ps1
                 name         = if ($m -and $m.originalPath) { Split-Path ([string]$m.originalPath) -Leaf } else { $_.Name }
                 reason       = if ($m) { [string]$m.reason } else { '' }
                 time         = if ($m) { [string]$m.quarantinedTime } else { $_.LastWriteTimeUtc.ToString('o') }

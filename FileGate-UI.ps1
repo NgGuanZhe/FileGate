@@ -1,7 +1,7 @@
 # FileGate app window - status, activity and quarantine at a glance. Runs UNELEVATED and
 # only READS: Logs\status.json (written by the watcher) and the daily JSONL logs.
 # The one action, Restore, launches Restore.ps1 elevated (Windows UAC prompt) with an
-# 8-hex-char id - never a filename, so a malicious filename cannot inject anything.
+# 16-hex-char id - never a filename, so a malicious filename cannot inject anything.
 # Opened from the Start menu shortcut Setup creates.
 
 #Requires -Version 5.1
@@ -88,6 +88,7 @@ $Friendly = @{
     'allowlisted' = 'Allowed (you restored it)'; 'vanished' = 'Removed before check'; 'unchecked' = 'Not checked'
     'quarantine-refused' = 'NOT quarantined (link)'; 'reparse-refused' = 'Suspicious folder swap'
     'quarantined-acl-failed' = 'Quarantined (lock failed)'; 'quarantine-aborted' = 'Quarantine aborted'
+    'logonly' = 'Logged (HackTool/PUP)'
 }
 
 function Get-LocalTime([string]$iso) {
@@ -123,7 +124,13 @@ function Read-Activity {
 }
 
 function Test-WatcherRunning($st) {
-    try { if ((Get-ScheduledTask -TaskName 'FileGate' -ErrorAction Stop).State -eq 'Running') { return $true } } catch { }
+    # The watcher holds watcher.lock open with no sharing: a sharing violation means it is alive right
+    # now; an open that succeeds means nobody holds it. (Unelevated Get-ScheduledTask can't see the task.)
+    $lock = Join-Path $Root 'watcher.lock'
+    if (Test-Path -LiteralPath $lock) {
+        try { ([IO.File]::Open($lock, 'Open', 'Read', 'ReadWrite')).Dispose(); return $false }
+        catch { if ($_.Exception.InnerException.HResult -eq -2147024864 -or $_.Exception.HResult -eq -2147024864) { return $true } }
+    }
     # fallback: heartbeat (status.json is rewritten every 30 s; long VT queues can delay it)
     if ($st -and $st.heartbeat) {
         try { return ((Get-Date).ToUniversalTime() - [datetime]::Parse($st.heartbeat, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes -lt 10 } catch { }
@@ -172,7 +179,7 @@ $ui.BtnRestore.Add_Click({
     $it = $ui.GridQuar.SelectedItem
     if (-not $it) { return }
     $id = [string]$it.Id
-    if ($id -notmatch '^[0-9a-f]{8}$') { [Windows.MessageBox]::Show('Unexpected entry - refresh and try again.', 'FileGate') | Out-Null; return }
+    if ($id -notmatch '^[0-9a-f]{16}$') { [Windows.MessageBox]::Show('Unexpected entry - refresh and try again.', 'FileGate') | Out-Null; return }
     $q = "Release '$($it.Name)'?`n`nIt was quarantined because:`n$($it.Reason)`n`nOnly restore files you trust. Windows will ask for admin permission next."
     if ([Windows.MessageBox]::Show($q, 'FileGate - Restore', 'YesNo', 'Warning') -ne 'Yes') { return }
     try {
