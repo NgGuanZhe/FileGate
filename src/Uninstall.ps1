@@ -35,6 +35,7 @@ if (Test-Path -LiteralPath (Join-Path $Root '.defender-exclusion-by-filegate')) 
     try { Remove-MpPreference -ExclusionPath (Join-Path $Root 'Quarantine') -ErrorAction Stop; Write-Host 'Defender exclusion removed.' } catch { }
 }
 Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate.lnk" -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate On-Off.lnk" -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate' -Recurse -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2   # let the stopped watcher release its files
 Set-Location $env:SystemRoot   # never sit inside the folder being deleted

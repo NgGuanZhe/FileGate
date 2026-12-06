@@ -156,7 +156,7 @@ function Update-View {
 
     if (-not $running) {
         $ui.Banner.Background = '#C62828'; $ui.BannerTitle.Text = 'FileGate is not running'
-        $ui.BannerSub.Text = 'New files are not being checked. Sign out and back in, or re-run Setup. Check the logs folder for the reason.'
+        $ui.BannerSub.Text = 'New files are not being checked. If you turned it off, use "FileGate On-Off" in the Start menu. Otherwise sign out and back in, or re-run Setup.'
     } elseif (-not (Test-Fresh $st)) {
         $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'FileGate looks stuck'
         $ui.BannerSub.Text = 'The watcher is running but has not reported for over 10 minutes. Sign out and back in; check the logs folder.'

@@ -108,6 +108,7 @@ FileGate/
 │  ├─ Watcher.ps1            the background gate (starts at logon, elevated)
 │  ├─ FileGate-UI.ps1        the FileGate app window
 │  ├─ Restore.ps1            releases a quarantined file (the app's Restore button)
+│  ├─ Toggle.ps1             the "FileGate On-Off" Start menu switch
 │  └─ Uninstall.ps1          removes everything (Settings -> Apps -> Uninstall)
 ├─ config/
 │  ├─ config.example.json    default settings (copied to config.json at install)
@@ -152,6 +153,7 @@ The app only reads; closing it doesn't stop protection (the watcher runs in the 
 | Keeping rules current | Monthly, elevated: `& "$env:ProgramFiles\FileGate\Setup.ps1" -UpdateRules` (re-downloads the YARA Forge core pack + recompiles). Use the installed copy, not the clone: anything on your account can edit `C:\Tools\FileGate`. |
 | Did anything happen today? | The app's **Activity** tab. Raw log: `$env:ProgramFiles\FileGate\Logs\filegate-<today>.jsonl` — one line per decision (no admin needed to read). |
 | Updating FileGate | `git pull` in the clone, then double-click `Install.cmd` again (your `config.json` is kept). |
+| Turning it off for a while | Start menu → **FileGate On-Off** (asks for admin). Off stays off across restarts until you click it again; the app shows red meanwhile. Sysmon keeps recording, so when you turn it back on, files created while it was off are checked. To skip a folder permanently, use `exclude_paths` instead. |
 
 ## Excluding folders (VMs, dev projects)
 

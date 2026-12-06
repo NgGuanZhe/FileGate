@@ -74,7 +74,7 @@ if (-not $UpdateRules) {
         $Repo = Split-Path -Parent $Here
         $map = [ordered]@{
             'src\Setup.ps1' = 'Setup.ps1'; 'src\Watcher.ps1' = 'Watcher.ps1'; 'src\Restore.ps1' = 'Restore.ps1'
-            'src\FileGate-UI.ps1' = 'FileGate-UI.ps1'; 'src\Uninstall.ps1' = 'Uninstall.ps1'
+            'src\FileGate-UI.ps1' = 'FileGate-UI.ps1'; 'src\Uninstall.ps1' = 'Uninstall.ps1'; 'src\Toggle.ps1' = 'Toggle.ps1'
             'config\sysmon-filegate.xml' = 'sysmon-filegate.xml'; 'config\config.example.json' = 'config.example.json'
             'rules\local-test.yar' = 'rules\local-test.yar'
         }
@@ -333,6 +333,14 @@ if (-not $UpdateRules) {
     $sh.IconLocation = "$env:SystemRoot\System32\shell32.dll,47"
     $sh.Description = 'FileGate - status, activity and quarantine'
     $sh.WorkingDirectory = $env:SystemRoot   # an open window must not hold the install dir (uninstall)
+    $sh.Save()
+    # On-Off switch (asks for admin; turning off stays off across restarts until switched back on)
+    $sh = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate On-Off.lnk")
+    $sh.TargetPath = $ps
+    $sh.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$Root\Toggle.ps1`""
+    $sh.IconLocation = "$env:SystemRoot\System32\shell32.dll,27"
+    $sh.Description = 'Turn FileGate off (stays off) or back on'
+    $sh.WorkingDirectory = $env:SystemRoot
     $sh.Save()
     # Settings -> Apps entry with a normal Uninstall button
     $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate'
