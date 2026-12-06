@@ -6,7 +6,7 @@ ProgramData — FileGate checks it automatically:
 
 1. **YARA locally** (free, instant, private) against the [YARA Forge](https://github.com/YARAHQ/yara-forge)
    community rule packs — known malware families get quarantined immediately.
-2. **VirusTotal cloud** (hash lookup, private; unknown executables uploaded) — if 3+
+2. **VirusTotal cloud** (hash lookup; uploading unknown executables is opt-in) — if 3+
    engines flag it *and* they mostly call it actual malware (Trojan/Stealer/Backdoor...),
    it gets quarantined. If 2+ engines name a stealer, ransomware, backdoor, RAT or spyware
    it is quarantined **even when most engines call it a HackTool** (a crack with a bundled
@@ -63,9 +63,11 @@ FileGate app (Start menu, runs as you, read-only)
   A known-malware hash seen again (second copy, re-extracted zip) is quarantined instantly
   with no VT lookup. When VT is offline or the quota is spent, files wait in a retry queue.
   No key = YARA-only mode (still useful).
-- Privacy: hash lookups and YARA are private. Only unknown *executables* are uploaded
-  (config: `upload_enabled`). Scripts, `.reg` and `.lnk` files — even downloaded ones — get a
-  private hash lookup only and are never uploaded.
+- Privacy: YARA is fully local. VirusTotal lookups send only the file's hash. **Uploading** unknown
+  executables is **off by default** — Setup asks (VirusTotal shares uploaded files with security
+  vendors and premium users); change `upload_enabled` in `config.json` later. Scripts, `.reg` and
+  `.lnk` files are never uploaded. Clean/unknown verdicts are re-checked after 1–7 days; malware
+  verdicts are kept.
 
 ## Install (any Windows 10/11 laptop, Home or Pro)
 
@@ -77,8 +79,11 @@ git clone https://github.com/<you>/FileGate.git C:\Tools\FileGate   # any folder
 ```
 
 Then double-click **`Install.cmd`** in that folder (Windows asks for admin permission) — or run
-`.\src\Setup.ps1` from an elevated PowerShell. Setup asks for your VirusTotal key (Enter = skip) and
-whether to exclude the Quarantine folder from Defender.
+`.\src\Setup.ps1` from an elevated PowerShell. Setup asks for your VirusTotal key (Enter = skip),
+whether to upload unknown executables (default No), and whether to exclude the Quarantine folder
+from Defender. It finishes by planting a harmless test file and **waiting to confirm it was
+quarantined** (`SELF-TEST PASSED`). If Sysmon is already installed by another tool, Setup asks
+before replacing its config, and Uninstall leaves it installed.
 
 The clone is just the **source** — put it anywhere; after install you can move or delete it. Setup installs the program to
 `C:\Program Files\FileGate` — a location Windows already protects, so unelevated malware
@@ -131,8 +136,9 @@ orange warning banner. When you switch:
 
 Open **FileGate** from the Start menu:
 
-- **Status** — green *You are protected*, orange *Defender is off*, or red *not running*; VirusTotal
-  lookups used today, files quarantined and waiting.
+- **Status** — green *You are protected* only when the watcher is alive and reporting, Defender
+  real-time protection is confirmed on, Sysmon is running and YARA rules are loaded; orange names
+  whichever is missing (or *looks stuck*); red *not running*.
 - **Activity** — every file checked and the result (Clean, Quarantined, Logged, Unknown to VirusTotal...).
 - **Quarantine** — what was caught and why; select one → **Restore selected...**.
 
@@ -187,6 +193,18 @@ name → kill the process, firewall-block its executable, toast. Inspiration: th
 removed "A Better Antivirus" project — same concept, rebuilt on native Windows
 mechanisms. Planned after the core gate has run stable.
 
+## Known limits
+
+- FileGate acts **after** a file is written and settled — a program can already be running by then.
+  Defender (or another real-time antivirus) is the blocking layer.
+- One loop does everything: a burst of files needing VirusTotal (4/min free tier) delays later checks.
+- The watcher runs while the installing account is signed in; Sysmon keeps logging meanwhile and the
+  watcher catches up from the 64 MB event log at next sign-in.
+- Logs, `status.json` and `Restored\` are readable by all local users (paths and file names of what
+  was checked). Fine on a personal PC; on a shared PC, treat them as visible to other users.
+- Hashing, scanning and moving re-open the file by path; a file changed in between is detected at
+  quarantine time (and kept, flagged) rather than prevented.
+
 ## Security notes for reviewers
 
 - The watcher runs elevated, so it runs from `C:\Program Files\FileGate`: Administrators +
@@ -206,6 +224,7 @@ mechanisms. Planned after the core gate has run stable.
   module would run as admin), and call `icacls`/`powershell` by full path. VT uploads use a private
   copy that must hash-match the judged file, so a folder swapped for a junction can't make the
   watcher publish an admin-only file. The YARA download is pinned to its published SHA-256.
+  `curl` is called with `-q` so a user-writable `_curlrc` can't alter the elevated upload.
 - The FileGate app runs unelevated and only reads `Logs\` (the watcher writes `status.json`
   there because users can't list `Quarantine\`). Its Restore button starts `Restore.ps1`
   through the Windows admin prompt and passes only an 8-hex-character id, never a filename.

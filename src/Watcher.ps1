@@ -51,6 +51,9 @@ else {
         $n = 0
         if (-not [int]::TryParse("$($Config.$f)", [ref]$n)) { $bad += "$f must be a whole number (got '$($Config.$f)')" }
     }
+    if ($null -ne $Config.upload_enabled -and $Config.upload_enabled -isnot [bool]) {
+        $bad += "upload_enabled must be true or false without quotes (got '$($Config.upload_enabled)')"
+    }
     if ($Config.vt_api_key) {
         $Config.vt_api_key = "$($Config.vt_api_key)".Trim()
         if ($Config.vt_api_key -notmatch '^[A-Za-z0-9]{20,}[A-Za-z0-9_-]*$') { $bad += 'vt_api_key malformed' }
@@ -317,7 +320,7 @@ function Start-VtUpload([string]$path, [string]$sha256) {
     if ($script:vtCount -ge $Config.vt_daily_cap) { return $null }   # uploads respect the cap too
     try {
         $size = (Get-Item -LiteralPath $path -ErrorAction Stop).Length
-        if ($size -gt 32MB) { Write-Log 'info' "vt upload skipped (over 32MB): $path"; return $null }
+        if ($size -gt 32MB) { Write-Log 'info' "vt upload skipped (over 32MB): $path"; return 'too-big' }
         while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Start-Sleep -Seconds 1 }
         # ALWAYS upload a private copy, and only if it is byte-identical to the file we judged:
         # this elevated process must not read a user path that a junction may now redirect to an
@@ -336,12 +339,17 @@ function Start-VtUpload([string]$path, [string]$sha256) {
             $hdrFile = Join-Path $priv ('vt-header-' + [guid]::NewGuid().ToString('N'))
             Set-Content -Path $hdrFile -Value "x-apikey: $($Config.vt_api_key)" -Encoding ASCII
             try {
-                $out = & "$env:SystemRoot\System32\curl.exe" -s -S -X POST `
+                # -q FIRST: never read a _curlrc/.curlrc - this curl runs elevated and %APPDATA%/%HOME%
+                # are user-writable (a planted config could add a proxy, dump the API key, or write files)
+                $out = & "$env:SystemRoot\System32\curl.exe" -q -s -S --connect-timeout 20 --max-time 300 `
+                    --fail-with-body -X POST `
                     -H "@$hdrFile" `
                     -F "file=@$uploadPath" 'https://www.virustotal.com/api/v3/files' 2>$null
+                $curlRc = $LASTEXITCODE
             } finally { Remove-Item -LiteralPath $hdrFile -Force -ErrorAction SilentlyContinue }
         } finally { Remove-Item -LiteralPath $uploadPath -Force -ErrorAction SilentlyContinue }
         $script:vtCount++; $script:lastVt = Get-Date
+        if ($curlRc -ne 0) { Write-Log 'warn' "vt upload failed (curl exit $curlRc): $path"; return $null }
         $resp = $out | ConvertFrom-Json
         if ($resp.data.id) {
             Write-Log 'info' "vt uploaded: $sha256 (analysis $($resp.data.id))"
@@ -354,7 +362,10 @@ function Start-VtUpload([string]$path, [string]$sha256) {
 
 # ---------------------------------------------------------------- YARA
 function Invoke-Yara([string]$path, [string]$bin) {
-    # returns rule-name array (empty = clean) | $null = engine/rules unavailable or scan failed (NEVER clean)
+    # returns @{ ok = $true; hits = @(rule names) }  (hits empty = clean)
+    #       | $null = engine/rules unavailable or scan failed (NEVER clean)
+    # A wrapper object, because PowerShell turns a returned empty array into $null at the caller -
+    # a clean scan would look exactly like a failed one.
     if (-not (Test-Path -LiteralPath $bin)) {
         if (-not $script:yaraWarned) { Write-Log 'warn' "yara rules missing: $bin (YARA layer inactive)"; $script:yaraWarned = $true }
         return $null
@@ -365,8 +376,7 @@ function Invoke-Yara([string]$path, [string]$bin) {
         Write-Log 'warn' "yara scan failed (exit $LASTEXITCODE): $path - falling through to VT"
         return $null
     }
-    if ($out) { return @($out | ForEach-Object { ($_ -split '\s+')[0] }) }
-    return @()
+    return @{ ok = $true; hits = @($out | Where-Object { $_ } | ForEach-Object { ($_ -split '\s+')[0] }) }
 }
 
 # ---------------------------------------------------------------- quarantine
@@ -384,8 +394,12 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
         # NTFS allows 255 chars per name: an attacker can pick a 250-char name so prefix+suffix overflow
         # and the move fails. Truncate; the full original path lives in the sidecar.
         $short = if ($leaf.Length -gt 80) { $leaf.Substring(0, 80) } else { $leaf }
-        $dest = Join-Path $QuarDir ($sha256.Substring(0, 8) + '_' + $short + '.quarantined')
-        Move-Item -LiteralPath $path -Destination $dest -Force
+        # unique per occurrence: two copies of setup.exe from different folders must not share a slot
+        $dest = Join-Path $QuarDir ($sha256.Substring(0, 8) + '_' + (Get-Date -Format 'yyyyMMddHHmmssfff') + '_' + $short + '.quarantined')
+        # -ErrorAction Stop: a failed move (file in use, e.g. already running) must NOT fall through to a
+        # hash of some other file and a false "quarantined" - the catch below reports it
+        Move-Item -LiteralPath $path -Destination $dest -ErrorAction Stop
+        if (Test-Path -LiteralPath $path) { throw "source still present after move" }
         # verify we moved the file we judged. If it was swapped between scan and move, KEEP it in
         # quarantine: moving it back into a user path from this elevated process could be redirected
         # by a junction planted meanwhile (admin file overwrite). A file swapped mid-quarantine is
@@ -446,10 +460,11 @@ function Test-LogOnlyToken([string]$ruleName) {
 function Get-VtAction($v) {
     # 'quarantine' | 'logonly' | 'clean'
     if (-not $v) { return 'clean' }
-    if (($v.malicious + $v.suspicious) -lt 3) { return 'clean' }
     # owner policy: stealer/ransomware/backdoor/RAT/spyware names from enough engines quarantine
-    # even when most engines call it a HackTool (trojanized crack). Restorable if trusted.
+    # even when most engines call it a HackTool (trojanized crack) - and even below the 3-engine
+    # minimum (2 engines naming a stealer is the configured bar). Restorable if trusted.
     if ([int]$v.highSignal -ge $Config.vt_high_signal_min) { return 'quarantine' }
+    if (($v.malicious + $v.suspicious) -lt 3) { return 'clean' }
     $nui = if ($v.classes.ContainsKey('nuisance')) { [int]$v.classes['nuisance'] } else { 0 }
     $mal = if ($v.classes.ContainsKey('malware')) { [int]$v.classes['malware'] } else { 0 }
     $oth = if ($v.classes.ContainsKey('other')) { [int]$v.classes['other'] } else { 0 }
@@ -488,13 +503,26 @@ function Get-VtScope([string]$path, [bool]$isPe) {
 }
 
 # ---------------------------------------------------------------- per-file pipeline
+function Get-CacheVerdict([string]$sha) {
+    # value = "verdict|yyyyMMdd". Malware verdicts never expire; VT-unknown expires after 1 day; other
+    # verdicts (clean, log-only, yara-only clean) after 7 days, so new detections and rule updates count.
+    if (-not $script:State.cache.ContainsKey($sha)) { return $null }
+    $v, $d = ([string]$script:State.cache[$sha]) -split '\|', 2
+    if ($v -like '*-quarantined') { return $v }
+    $age = 999
+    try { $age = ((Get-Date) - [datetime]::ParseExact($d, 'yyyyMMdd', $null)).TotalDays } catch { }
+    $ttl = if ($v -eq 'vt-unknown-hash') { 1 } else { 7 }
+    if ($age -gt $ttl) { $script:State.cache.Remove($sha); return $null }
+    return $v
+}
+
 function Set-CacheVerdict([string]$sha, [string]$verdict) {
-    $script:State.cache[$sha] = $verdict
+    $script:State.cache[$sha] = $verdict + '|' + (Get-Date -Format 'yyyyMMdd')
     if ($script:State.cache.Count -gt 1000) {
         # Known limit: simple cap - drop non-malware verdicts on overflow; malware verdicts are kept so
         # a later copy is still re-quarantined instantly. Upgrade to LRU if 1000 malware hashes ever matter.
         $keep = @{}
-        foreach ($k in $script:State.cache.Keys) { if ($script:State.cache[$k] -like '*-quarantined') { $keep[$k] = $script:State.cache[$k] } }
+        foreach ($k in $script:State.cache.Keys) { if ($script:State.cache[$k] -like '*-quarantined*') { $keep[$k] = $script:State.cache[$k] } }
         $script:State.cache = $keep
         Write-Log 'info' "verdict cache capped at 1000: kept $($keep.Count) malware verdicts"
     }
@@ -543,8 +571,8 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             Write-Log 'info' "allowlisted (restored by user): $path" @{ verdict = 'allowlisted'; sha256 = $sha; image = $image }
             return
         }
-        if ($script:State.cache.ContainsKey($sha)) {
-            $cached = $script:State.cache[$sha]
+        $cached = Get-CacheVerdict $sha
+        if ($cached) {
             if ($cached -like '*-quarantined') {
                 # known malware again (2nd copy, re-extracted zip): quarantine instantly, no VT quota spent
                 $null = Invoke-Quarantine $path $sha "known malware (seen before: $cached)" $image
@@ -555,19 +583,20 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         }
 
         # --- YARA layer (local, free). $null = engine unavailable/failed -> fall through to VT, never "clean"
-        $yaraHits = Invoke-Yara $path (Join-Path $RulesDir 'core.bin')
-        if ($null -ne $yaraHits) {
-            $hard = @($yaraHits | Where-Object { -not (Test-LogOnlyToken $_) })
-            $soft = @($yaraHits | Where-Object { Test-LogOnlyToken $_ })
+        $yara = Invoke-Yara $path (Join-Path $RulesDir 'core.bin')
+        $soft = @()
+        if ($yara) {
+            $hard = @($yara.hits | Where-Object { -not (Test-LogOnlyToken $_) })
+            $soft = @($yara.hits | Where-Object { Test-LogOnlyToken $_ })
             if ($hard.Count -gt 0) {
                 $ok = Invoke-Quarantine $path $sha ("YARA malware rule: " + ($hard -join ', ')) $image
                 if ($ok) { Set-CacheVerdict $sha 'yara-quarantined' }
                 return
             }
             if ($soft.Count -gt 0) {
+                # a HackTool-class local hit is recorded, but VT still gets a say: a crack with a bundled
+                # stealer must not be waved through by a weak local label
                 Write-Log 'info' "yara log-only hit ($($soft -join ', ')): $path" @{ verdict = 'logged'; sha256 = $sha; yara = @($soft); image = $image }
-                Set-CacheVerdict $sha 'yara-logonly'
-                return
             }
         } elseif (-not $Config.vt_api_key) {
             # YARA unavailable AND no VT: no verdict - log, do NOT cache
@@ -578,7 +607,8 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         # --- VirusTotal layer (only for files in VT scope; YARA ran and was clean, or YARA failed)
         $scope = if ($Config.vt_api_key) { Get-VtScope $path $isPe } else { 'yara-only (no vt key)' }
         if ($scope -ne 'vt') {
-            if ($null -eq $yaraHits) {
+            if ($soft.Count -gt 0) { Set-CacheVerdict $sha 'yara-logonly'; return }
+            if (-not $yara) {
                 # YARA failed and VT not in scope: no verdict - do NOT cache, retry later
                 Write-Log 'warn' "unchecked (yara failed, $scope): $path" @{ verdict = 'unchecked'; sha256 = $sha; image = $image }
                 Add-Deferred $path $image $isPe
@@ -595,7 +625,12 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             # but are never uploaded: a work script from Slack/email would become public on VT.
             if ($Config.upload_enabled -and (@($Config.upload_extensions) -contains $ext -or $isPe)) {
                 $id = Start-VtUpload $path $sha
-                if ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
+                if ($id -eq 'too-big') {
+                    # permanent: retrying would only burn a VT lookup every 10 min for 3 days
+                    Set-CacheVerdict $sha 'vt-unknown-hash'
+                    Write-Log 'info' "vt unknown hash, too big to upload (YARA-only verdict): $path" @{ verdict = 'unknown'; sha256 = $sha; image = $image }
+                }
+                elseif ($id) { $script:VtPoll += @{ id = $id; path = $path; sha256 = $sha; image = $image; addedTicks = [datetime]::UtcNow.Ticks; nextTicks = [datetime]::UtcNow.Ticks + 60 * $TicksPerSec } }
                 else { Write-Log 'info' "vt upload deferred (quota/offline): $path" @{ sha256 = $sha; image = $image }; Add-Deferred $path $image $isPe }
             } else {
                 Set-CacheVerdict $sha 'vt-unknown-hash'
@@ -706,6 +741,8 @@ function Write-Status {
         [ordered]@{
             heartbeat = $now.ToUniversalTime().ToString('o'); version = 'rev 3.2'
             defenderRtp = $script:rtp; vtKey = [bool]$Config.vt_api_key; vtUsedToday = $used; vtCap = $Config.vt_daily_cap
+            sysmon = ((Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status -eq 'Running')
+            yara = (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) -and (Test-Path -LiteralPath (Join-Path $BinDir 'yara64.exe'))
             waiting = $script:Pending.Count + @($script:Deferred).Count + @($script:VtPoll).Count + @($script:RetryQueue).Count
             quarantine = $q
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
@@ -810,7 +847,7 @@ try {
     try { Move-Item -LiteralPath $StatePath -Destination ($StatePath + '.bad') -Force } catch { }
     $oldest = 0
     try { $oldest = [int](Get-WinEvent -LogName $EventLog -Oldest -MaxEvents 1 -ErrorAction Stop).RecordId } catch { }
-    $script:State = @{ bookmark = [long]$oldest; cache = @{} }
+    $script:State = @{ bookmark = [long][Math]::Max(0, $oldest - 1); cache = @{} }
     Write-Log 'warn' "state.json corrupt - moved to state.json.bad, resuming from oldest event $oldest"
 }
 if (-not $script:State) {
@@ -859,8 +896,12 @@ while ($true) {
             $newest = 0
             try { $newest = [int](Get-WinEvent -LogName $EventLog -MaxEvents 1 -ErrorAction SilentlyContinue).RecordId } catch { }
             if ($newest -gt 0 -and $newest -lt $bk) {
-                Write-Log 'warn' "event log cleared/rolled: resetting bookmark $bk -> $newest"
-                $script:State.bookmark = [long]$newest
+                # cleared: record ids restarted - re-read everything that survived, not just what comes next
+                $oldest = 0
+                try { $oldest = [int](Get-WinEvent -LogName $EventLog -Oldest -MaxEvents 1 -ErrorAction SilentlyContinue).RecordId } catch { }
+                $nb = [Math]::Max(0, $oldest - 1)
+                Write-Log 'warn' "event log cleared/rolled: resetting bookmark $bk -> $nb"
+                $script:State.bookmark = [long]$nb
             }
         }
 

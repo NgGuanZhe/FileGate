@@ -132,7 +132,19 @@ if (-not $UpdateRules) {
     Assert-MicrosoftSigned $sysmonExe
     Write-Host 'Sysmon signature verified (exact Microsoft subject).' -ForegroundColor Green
 
-    if ($svc) {
+    # remember whether FileGate installed Sysmon, so Uninstall only removes what we added
+    $sysmonOwned = Join-Path $Root '.sysmon-installed-by-filegate'
+    if ($svc -and -not (Test-Path -LiteralPath $sysmonOwned)) {
+        Write-Host ''
+        Write-Host 'Sysmon is ALREADY installed on this PC (another tool may rely on it).' -ForegroundColor Yellow
+        Write-Host "FileGate's config replaces the current one and turns off Sysmon's other logging (processes, network...)." -ForegroundColor Yellow
+        if ((Read-Host 'Replace the existing Sysmon config with FileGate''s? [y/N]') -notmatch '^[yY]$') {
+            throw 'Stopped: existing Sysmon left untouched. Merge config\sysmon-filegate.xml into your Sysmon config yourself, then re-run Setup.'
+        }
+        $rc = Invoke-Native $sysmonExe @('-c', (Join-Path $Root 'sysmon-filegate.xml'))
+        if ($rc -ne 0) { throw "Sysmon config update failed (exit $rc)" }
+        Write-Host 'Existing Sysmon now uses the FileGate config (Uninstall will leave Sysmon installed).' -ForegroundColor Green
+    } elseif ($svc) {
         Write-Host 'Sysmon service present - updating config only.' -ForegroundColor DarkGray
         $rc = Invoke-Native $sysmonExe @('-c', (Join-Path $Root 'sysmon-filegate.xml'))
         if ($rc -ne 0) { throw "Sysmon config update failed (exit $rc)" }
@@ -141,6 +153,7 @@ if (-not $UpdateRules) {
         $rc = Invoke-Native $sysmonExe @('-accepteula', '-i', (Join-Path $Root 'sysmon-filegate.xml'))
         if ($rc -ne 0) { throw "Sysmon install failed (exit $rc)" }
         if ((Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status -ne 'Running') { throw 'Sysmon service not running after install' }
+        Set-Content -LiteralPath $sysmonOwned -Value (Get-Date -Format o)
         Write-Host 'Sysmon installed.' -ForegroundColor Green
     }
     # 64 MB event log so a sleeping watcher has days of headroom (non-fatal)
@@ -189,8 +202,10 @@ try {
     $zip = Join-Path $stage 'dl.zip'
     Get-FileFromWeb 'https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip' $zip
     Expand-Archive $zip (Join-Path $stage 'x') -Force
-    $yar = Get-ChildItem (Join-Path $stage 'x') -Recurse -Filter '*.yar' | Select-Object -First 1
-    if (-not $yar) { throw 'no .yar found in forge core zip' }
+    # the exact asset, not "first .yar found"
+    $yar = @(Get-ChildItem (Join-Path $stage 'x') -Recurse -Filter 'yara-rules-core.yar')
+    if ($yar.Count -ne 1) { throw "expected exactly one yara-rules-core.yar in the forge core zip, found $($yar.Count)" }
+    $yar = $yar[0]
     Copy-Item -LiteralPath $yar.FullName (Join-Path $Root 'rules\forge-core.yar') -Force
 } finally { Remove-Stage $stage }
 
@@ -220,7 +235,18 @@ if (-not $UpdateRules) {
         while ($key -and $key -notmatch '^[A-Za-z0-9]{20,}[A-Za-z0-9_-]*$') {
             $key = (Read-Host 'That does not look like a VT API key (letters/digits, 64 chars). Paste again, or Enter to skip').Trim()
         }
-        if ($key) { $cfg.vt_api_key = $key; $cfg | ConvertTo-Json -Depth 5 | Set-Content $cfgPath -Encoding UTF8 }
+        if ($key) {
+            $cfg.vt_api_key = $key
+            # hash lookups only send a fingerprint; uploading sends the whole file, which VirusTotal shares
+            # with its partners and premium customers - an explicit choice, default No
+            Write-Host ''
+            Write-Host 'Unknown executables (never seen by VirusTotal) can also be UPLOADED for analysis.' -ForegroundColor Cyan
+            Write-Host 'Uploaded files are shared by VirusTotal with security vendors and premium users. Scripts are never uploaded.' -ForegroundColor DarkGray
+            $up = Read-Host 'Upload unknown executables to VirusTotal? [y/N]'
+            $cfg | Add-Member -NotePropertyName upload_enabled -NotePropertyValue ($up -match '^[yY]$') -Force
+            $cfg | ConvertTo-Json -Depth 5 | Set-Content $cfgPath -Encoding UTF8
+            Write-Host ("Uploads " + $(if ($cfg.upload_enabled) { 'ON' } else { 'OFF (hash lookups only)' }) + " - change upload_enabled in $cfgPath any time.") -ForegroundColor Green
+        }
     } else { Write-Host 'VT key already configured.' -ForegroundColor DarkGray }
 }
 
@@ -241,6 +267,7 @@ if (-not $UpdateRules) {
             $ans = Read-Host "Exclude Quarantine folder from Defender? Keeps verdicts/restores possible (folder is admins-only) [Y/n]"
             if ($ans -ne 'n') {
                 Add-MpPreference -ExclusionPath $quar
+                Set-Content -LiteralPath (Join-Path $Root '.defender-exclusion-by-filegate') -Value (Get-Date -Format o)
                 Write-Host 'Defender exclusion added.' -ForegroundColor Green
             } else { Write-Host 'Skipped - Defender may delete quarantined files.' -ForegroundColor Yellow }
         }
@@ -302,9 +329,20 @@ if (-not $UpdateRules) {
     # marker split in two so Setup.ps1 itself never matches the self-test YARA rule (the repo is scanned too)
     Set-Content -Path $testPath -Value (('FILEGATE_QUARANTINE_' + 'TEST') + " $stamp") -Encoding ASCII
     Write-Host ''
-    Write-Host "Self-test: created $testPath" -ForegroundColor Cyan
-    Write-Host 'Expect a quarantine toast + the file moving to Quarantine\ within ~30 s.'
-    Write-Host "(Afterwards, delete it from $Root\Quarantine or try a restore with:  & `"$Root\Restore.ps1`")"
+    Write-Host "Self-test: created $testPath - waiting for FileGate to quarantine it (up to 90 s)..." -ForegroundColor Cyan
+    $passed = $false
+    for ($i = 0; $i -lt 45 -and -not $passed; $i++) {
+        Start-Sleep -Seconds 2
+        $passed = (-not (Test-Path -LiteralPath $testPath)) -and
+                  @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter "*filegate-selftest-$stamp*.quarantined" -ErrorAction SilentlyContinue).Count -eq 1
+    }
+    if ($passed) {
+        Write-Host 'SELF-TEST PASSED: Sysmon saw the file, YARA flagged it, and it was quarantined.' -ForegroundColor Green
+        Write-Host '(It shows in the FileGate app''s Quarantine tab - restore it to try that out, or just leave it.)'
+    } else {
+        Write-Host 'SELF-TEST FAILED: the test file was not quarantined within 90 s.' -ForegroundColor Red
+        Write-Host "Check $Root\Logs\filegate-$(Get-Date -Format yyyyMMdd).jsonl and the Sysmon service, then re-run Setup." -ForegroundColor Red
+    }
 }
 
 Write-Host ''

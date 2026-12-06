@@ -3,7 +3,7 @@
   "poll_seconds": 5,
   "vt_daily_cap": 450,
   "vt_min_interval_sec": 16,
-  "upload_enabled": true,
+  "upload_enabled": false,
   "upload_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".iso", ".jar", ".msix", ".appx"],
   "gated_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".lnk", ".jar", ".iso", ".reg", ".chm", ".msix", ".appx", ".vhd", ".vhdx"],
   "executable_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".sys", ".ocx", ".msix", ".appx"],

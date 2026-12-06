@@ -123,6 +123,12 @@ function Read-Activity {
     return ,$rows.ToArray()
 }
 
+function Test-Fresh($st) {
+    # status.json is rewritten every 30 s; long VT queues can delay it, so allow 10 min
+    if (-not $st -or -not $st.heartbeat) { return $false }
+    try { return ((Get-Date).ToUniversalTime() - [datetime]::Parse($st.heartbeat, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes -lt 10 } catch { return $false }
+}
+
 function Test-WatcherRunning($st) {
     # The watcher holds watcher.lock open with no sharing: a sharing violation means it is alive right
     # now; an open that succeeds means nobody holds it. (Unelevated Get-ScheduledTask can't see the task.)
@@ -151,15 +157,21 @@ function Update-View {
     if (-not $running) {
         $ui.Banner.Background = '#C62828'; $ui.BannerTitle.Text = 'FileGate is not running'
         $ui.BannerSub.Text = 'New files are not being checked. Sign out and back in, or re-run Setup. Check the logs folder for the reason.'
-    } elseif ($st -and $st.defenderRtp -eq $false) {
+    } elseif (-not (Test-Fresh $st)) {
+        $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'FileGate looks stuck'
+        $ui.BannerSub.Text = 'The watcher is running but has not reported for over 10 minutes. Sign out and back in; check the logs folder.'
+    } elseif ($st.defenderRtp -ne $true) {
         $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'Protected - with a warning'
-        $ui.BannerSub.Text = 'FileGate is running, but Microsoft Defender real-time protection is off. FileGate is a second gate, not a replacement.'
+        $ui.BannerSub.Text = 'Microsoft Defender real-time protection is ' + $(if ($st.defenderRtp -eq $false) { 'off' } else { 'not confirmed' }) + '. FileGate is a second gate, not a replacement.'
+    } elseif ($st.sysmon -eq $false -or $st.yara -eq $false) {
+        $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'Protected - with a warning'
+        $ui.BannerSub.Text = $(if ($st.sysmon -eq $false) { 'Sysmon (the file sensor) is not running - new files are not being seen. Re-run Setup.' } else { 'YARA rules are missing - only VirusTotal is checking files. Re-run Setup.' })
     } else {
         $ui.Banner.Background = '#2E7D32'; $ui.BannerTitle.Text = 'You are protected'
         $ui.BannerSub.Text = 'FileGate is watching new files across the whole computer.'
     }
     $ui.StWatcher.Text  = 'Watcher:  ' + $(if ($running) { 'running' } else { 'NOT running' }) + $(if ($st) { "   (last update $(Get-LocalTime $st.heartbeat), $($st.version))" } else { '' })
-    $ui.StDefender.Text = 'Defender real-time protection:  ' + $(if (-not $st -or $null -eq $st.defenderRtp) { 'unknown' } elseif ($st.defenderRtp) { 'on' } else { 'OFF' })
+    $ui.StDefender.Text = $(if ($st) { "File sensor (Sysmon):  $(if ($st.sysmon) { 'running' } else { 'NOT running' })     YARA rules:  $(if ($st.yara) { 'loaded' } else { 'MISSING' })`n" } else { '' }) + 'Defender real-time protection:  ' + $(if (-not $st -or $null -eq $st.defenderRtp) { 'unknown' } elseif ($st.defenderRtp) { 'on' } else { 'OFF' })
     $ui.StVt.Text       = 'VirusTotal:  ' + $(if (-not $st) { 'unknown' } elseif (-not $st.vtKey) { 'no API key (YARA-only mode)' } else { "$($st.vtUsedToday) of $($st.vtCap) lookups used today" })
     $ui.StQuar.Text     = "Quarantined files:  $($quar.Count)"
     $ui.StWaiting.Text  = 'Files waiting for a verdict:  ' + $(if ($st) { $st.waiting } else { 'unknown' })

@@ -41,6 +41,24 @@
         <TargetFilename condition="end with">.appx</TargetFilename>
         <TargetFilename condition="end with">.vhd</TargetFilename>
         <TargetFilename condition="end with">.vhdx</TargetFilename>
+        <!-- .dll is not listed globally (Windows Update writes thousands); Event 29 covers new PEs
+             everywhere except C:\Windows - so catch DLLs in the C:\Windows dirs any user can write to -->
+        <Rule name="dll in user-writable Windows dirs" groupRelation="and">
+          <TargetFilename condition="end with">.dll</TargetFilename>
+          <TargetFilename condition="begin with">C:\Windows\Temp\</TargetFilename>
+        </Rule>
+        <Rule name="dll in Windows\Tasks" groupRelation="and">
+          <TargetFilename condition="end with">.dll</TargetFilename>
+          <TargetFilename condition="begin with">C:\Windows\Tasks\</TargetFilename>
+        </Rule>
+        <Rule name="dll in Windows\Tracing" groupRelation="and">
+          <TargetFilename condition="end with">.dll</TargetFilename>
+          <TargetFilename condition="begin with">C:\Windows\Tracing\</TargetFilename>
+        </Rule>
+        <Rule name="dll in spool color" groupRelation="and">
+          <TargetFilename condition="end with">.dll</TargetFilename>
+          <TargetFilename condition="begin with">C:\Windows\System32\spool\drivers\color\</TargetFilename>
+        </Rule>
         <!-- download-manager temp names: written as setup.exe.!qB, then RENAMED (no Event 11 on
              rename). The watcher tracks the temp name and follows it to the final name.
              Browser temp names (.crdownload/.partial/.download) need no rule here: browsers write

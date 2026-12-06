@@ -23,12 +23,17 @@ if (Get-ScheduledTask -TaskName 'FileGate' -ErrorAction SilentlyContinue) {
     Unregister-ScheduledTask -TaskName 'FileGate' -Confirm:$false
     Write-Host 'Watcher task removed.'
 }
+# undo only what FileGate itself added (Setup leaves these markers)
 $sysmon = Join-Path $Root 'bin\Sysmon64.exe'
 if ((Get-Service Sysmon64 -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $sysmon)) {
-    & $sysmon -u force 2>$null | Out-Null
-    Write-Host 'Sysmon removed.'
+    if (Test-Path -LiteralPath (Join-Path $Root '.sysmon-installed-by-filegate')) {
+        & $sysmon -u force 2>$null | Out-Null
+        Write-Host 'Sysmon removed.'
+    } else { Write-Host 'Sysmon was installed before FileGate - left installed (its config is still FileGate''s; restore your own).' -ForegroundColor Yellow }
 }
-try { Remove-MpPreference -ExclusionPath (Join-Path $Root 'Quarantine') -ErrorAction Stop; Write-Host 'Defender exclusion removed.' } catch { }
+if (Test-Path -LiteralPath (Join-Path $Root '.defender-exclusion-by-filegate')) {
+    try { Remove-MpPreference -ExclusionPath (Join-Path $Root 'Quarantine') -ErrorAction Stop; Write-Host 'Defender exclusion removed.' } catch { }
+}
 Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate.lnk" -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate' -Recurse -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2   # let the stopped watcher release its files
