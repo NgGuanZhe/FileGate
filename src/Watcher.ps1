@@ -111,10 +111,19 @@ function Write-Log([string]$level, [string]$msg, $extra = $null) {
             if ($extra -is [System.Collections.IDictionary]) { foreach ($k in $extra.Keys) { $line[$k] = $extra[$k] } }
             else { foreach ($p in $extra.PSObject.Properties) { $line[$p.Name] = $p.Value } }
         }
+        # file context (set while a file is processed): structured path for SIEMs, and on the decision
+        # line the creation time + seconds from file creation to verdict (metrics)
+        if ($script:LogCtx) {
+            if (-not $line.Contains('path')) { $line['path'] = $script:LogCtx.path }
+            if ($line.Contains('verdict') -and $script:LogCtx.created) {
+                $line['createdUtc'] = $script:LogCtx.created.ToString('o')
+                $line['secondsToVerdict'] = [Math]::Round(((Get-Date).ToUniversalTime() - $script:LogCtx.created).TotalSeconds, 1)
+            }
+        }
         $file = Join-Path $LogDir ('filegate-{0:yyyyMMdd}.jsonl' -f (Get-Date))
         ($line | ConvertTo-Json -Compress -Depth 6) | Add-Content -Path $file -Encoding UTF8
         Get-ChildItem $LogDir -Filter 'filegate-*.jsonl' -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-14) } | Remove-Item -ErrorAction SilentlyContinue
+            Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-90) } | Remove-Item -ErrorAction SilentlyContinue
     } catch {
         # logger must never die silently: fall back to the Application event log
         try { [Diagnostics.EventLog]::WriteEntry('FileGate', "log write failed: $msg", 'Warning') } catch { }
@@ -617,8 +626,13 @@ function Add-Deferred([string]$path, [string]$image, [bool]$isPe) {
     $script:Deferred += @{ path = $path; image = $image; isPe = $isPe; firstTicks = $first; dueTicks = $now + 600 * $TicksPerSec }
 }
 
-function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false) {
+function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false, $created = $null) {
     $hold = $null
+    # $created may come back from state.json as text after a restart: accept a date or nothing
+    $c = $null
+    if ($created -is [datetime]) { $c = $created.ToUniversalTime() }
+    elseif ($created) { try { $c = [datetime]::Parse([string]$created, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal,AssumeUniversal') } catch { } }
+    $script:LogCtx = @{ path = $path; created = $c }
     try {
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Log 'info' "vanished before processing (likely Defender): $path" @{ verdict = 'vanished'; image = $image }
@@ -666,7 +680,7 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
                 $null = Invoke-Quarantine $path $sha "known malware (seen before: $cached)" $image $isPe
                 return
             }
-            Write-Log 'info' "cached verdict ($cached): $path" @{ sha256 = $sha; image = $image }
+            Write-Log 'info' "cached verdict ($cached): $path" @{ verdict = 'cached'; cachedVerdict = $cached; sha256 = $sha; image = $image }
             return
         }
 
@@ -754,7 +768,7 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         Add-Deferred $path $image $isPe
     } catch {
         Write-Log 'warn' "process-file error for $path : $($_.Exception.Message)" @{ image = $image }
-    } finally { if ($hold) { $hold.Dispose() } }
+    } finally { if ($hold) { $hold.Dispose() }; $script:LogCtx = $null }
 }
 
 # ---------------------------------------------------------------- VT analysis poll
@@ -763,7 +777,8 @@ function Poll-VtAnalyses {
     $still = @()
     $now = [datetime]::UtcNow.Ticks
     foreach ($p in @($script:VtPoll)) {
-        if ($now -lt [int64]$p.nextTicks) { $still += $p; continue }      # backoff: one query per entry per 2 min
+        if ($now -lt [int64]$p.nextTicks) { $still += $p; continue }
+        $script:LogCtx = @{ path = $p.path; created = $null }      # backoff: one query per entry per 2 min
         $p.nextTicks = $now + 120 * $TicksPerSec
         $ageSec = ($now - [int64]$p.addedTicks) / $TicksPerSec
         try {
@@ -802,6 +817,7 @@ function Poll-VtAnalyses {
             $still += $p
         }
     }
+    $script:LogCtx = $null
     $script:VtPoll = $still
 }
 
@@ -899,11 +915,11 @@ function Invoke-PendingStep {
         if ($state -eq 'dup') { $script:Pending.Remove($k); continue }
         if ($state -eq 'churn') {
             Write-Log 'warn' "file keeps changing with no writer for 10 min - checking now: $($it.path)" @{ image = $it.image }
-            Process-File $it.path $it.image 0 ([bool]$it.isPe); continue
+            Process-File $it.path $it.image 0 ([bool]$it.isPe) $it.created; continue
         }
         if ($state -ne 'wait' -or $ageSec -gt 86400) {
             $script:Pending.Remove($k)
-            Process-File $it.path $it.image 0 ([bool]$it.isPe)
+            Process-File $it.path $it.image 0 ([bool]$it.isPe) $it.created
         }
     }
 }
@@ -996,7 +1012,8 @@ while ($true) {
                     if ($isPe) { $script:Pending[$key].isPe = $true }
                     continue
                 }
-                $script:Pending[$key] = @{ path = $path; image = $img; isPe = $isPe; len = -1; writeTicks = 0; stable = 0; queuedTicks = [datetime]::UtcNow.Ticks }
+                $script:Pending[$key] = @{ path = $path; image = $img; isPe = $isPe; len = -1; writeTicks = 0; stable = 0; queuedTicks = [datetime]::UtcNow.Ticks
+                                           created = $ev.TimeCreated.ToUniversalTime() }   # when Sysmon saw the file appear
             }
             $script:State.bookmark = [int64]$events[-1].RecordId
         } elseif ($bk -gt 0) {
