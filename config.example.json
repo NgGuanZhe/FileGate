@@ -5,7 +5,9 @@
   "vt_min_interval_sec": 16,
   "upload_enabled": true,
   "upload_extensions": [".exe", ".msi", ".scr", ".com", ".pif", ".cpl", ".iso", ".jar"],
-  "yara_logonly_name_tokens": ["HACKTOOL", "HKTL", "PUA", "PUP", "KEYGEN", "KMS", "ACTIVATOR", "CHEAT", "FORENSIC", "TRIAGE"],
+  "gated_extensions": [".exe", ".msi", ".scr", ".com", ".pif", ".cpl", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".lnk", ".jar", ".iso", ".reg"],
+  "yara_logonly_name_tokens": ["HACKTOOL", "HKTL", "PUA", "PUP", "KEYGEN", "KMS", "ACTIVATOR"],
+  "yara_malware_name_tokens": ["MALWARE", "TROJAN", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE", "WIPER", "IMPLANT", "LOADER"],
   "vt_malware_class_tokens": ["TROJAN", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "MINER", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE"],
   "vt_nuisance_class_tokens": ["HACKTOOL", "RISKTOOL", "NOT-A-VIRUS", "NOTAVIRUS", "PUA", "PUP", "KEYGEN", "KMS", "ADWARE"]
 }

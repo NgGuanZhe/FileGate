@@ -10,9 +10,10 @@ ProgramData — FileGate checks it automatically:
    engines flag it *and* they mostly call it actual malware (Trojan/Stealer/Backdoor...),
    it gets quarantined.
 
-**Quarantined** = moved to `Quarantine\`, locked to admins-only, renamed so it can't be
-double-clicked, toast notification shown, Defender quick-scan nudged on the source
-folder. Every log line includes the one-liner to restore a file if you disagree.
+**Quarantined** = moved to `Quarantine\`, locked to Administrators-only, renamed so it
+can't be double-clicked, toast notification shown, targeted Defender scan of the source
+folder. Every quarantined file keeps a sidecar `.json` (original path, hash, reason), and
+`Restore.ps1` puts it back — nothing is ever pasted from a log into a shell.
 
 Cracked-software policy: detections that are mostly *HackTool/PUP-class* (KMS activators,
 keygens) are **logged, not quarantined** — AV vendors flag those even when they're
@@ -25,11 +26,12 @@ second gate, not the first.
 
 ```
 Sysmon driver (Microsoft, kernel-level)
-   └─ logs ONLY file-create events (11 + 15) for risky extensions, everywhere,
-      including USB. ~zero CPU: filtering happens in the kernel.
+   └─ logs ONLY: file-create events (11) for risky extensions, everywhere including USB,
+      plus mark-of-the-web writes (15) that catch browser downloads.
+      ~zero CPU: filtering happens in the kernel.
 Watcher.ps1 (PowerShell, starts at logon, ~5 s poll)
    ├─ tails the Sysmon event log (catches up after sleep/restart - 64 MB buffer)
-   ├─ waits for files to finish writing (torrent mid-downloads are safe)
+   ├─ waits for size AND last-write-time to settle (torrent mid-downloads are safe)
    ├─ YARA scan  → malware-family hit?  → QUARANTINE
    ├─ VT lookup  → 3+ engines + malware-class names? → QUARANTINE
    │              mostly HackTool/PUP names? → log only
@@ -78,8 +80,8 @@ installed, Defender sits passive. When the subscription lapses:
 | Question | Answer |
 |---|---|
 | How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |
-| Something got quarantined. Now what? | Open the newest log (`Logs\filegate-YYYYMMDD.jsonl`), find the `QUARANTINED` line, copy its `restore` string, paste into an elevated PowerShell. |
-| False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, the restore line puts it back. |
+| Something got quarantined. Now what? | From an elevated PowerShell in `C:\Tools\FileGate`: `.\Restore.ps1 -File "C:\Tools\FileGate\Quarantine\<sha8>_<name>.quarantined"` — it reads the sidecar `.json` (original path, reason) and moves the file back. The toast and the `QUARANTINED` log line both name the file. |
+| False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, `Restore.ps1` puts it back. |
 | Keeping rules current | Monthly: `.\Setup.ps1 -UpdateRules` (re-downloads YARA Forge weekly packs + recompiles). |
 | Did anything happen today? | `Get-Content C:\Tools\FileGate\Logs\filegate-<today>.jsonl` — every decision is one line. |
 
@@ -110,10 +112,13 @@ mechanisms. Planned after the core gate has run stable.
 ## Security notes for reviewers
 
 - `Quarantine\` is excluded from Defender (so our verdicts stay inspectable and
-  restores are possible). The folder is admins-ACLd and files carry a `.quarantined`
-  extension. If you'd rather Defender delete them, remove the exclusion.
+  restores are possible). The entire FileGate folder is locked to Administrators +
+  SYSTEM by Setup (it runs elevated, so unelevated malware cannot rewrite the scripts
+  or stage payloads), and quarantined files additionally have ownership moved to
+  Administrators so the downloading user cannot re-grant access from unelevated code.
+  If you'd rather Defender delete quarantined files, remove the exclusion.
 - Quarantine is *move + strip inheritance + admins-only* — not encryption. An
-  administrator can restore anything; that's the point.
+  administrator can restore anything (via `Restore.ps1`); that's the point.
 - Sysmon runs as a boot-start kernel driver — standard Microsoft Sysinternals
   component, unsigned-config changes require admin. Uninstall anytime with
   `Sysmon64 -u force`.
