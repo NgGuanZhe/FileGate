@@ -1,6 +1,6 @@
 # FileGate Setup - install, update rules, or repair. Idempotent: safe to rerun.
 # Run from an ELEVATED PowerShell, in the cloned repo:
-#   cd C:\Tools\FileGate ; .\Setup.ps1
+#   double-click Install.cmd   (or:  cd C:\Tools\FileGate ; .\src\Setup.ps1)
 # Update YARA rules only (monthly):
 #   & "$env:ProgramFiles\FileGate\Setup.ps1" -UpdateRules   (the installed copy, not the clone)
 # Requires: Windows 10 or 11 (Home or Pro), PowerShell 5.1+, internet.
@@ -22,7 +22,7 @@ $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$en
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12   # stock Win10 PS 5.1 defaults below GitHub's minimum
-$Src  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Here = Split-Path -Parent $MyInvocation.MyCommand.Path   # repo\src, or the install dir itself
 $Root = Join-Path $env:ProgramFiles 'FileGate'
 
 # --- must be elevated
@@ -68,11 +68,18 @@ if (-not $UpdateRules) {
         if (-not (Test-Path $p)) { New-Item -ItemType Directory -Path $p -Force | Out-Null }
     }
     # copy the program files from the repo (refreshed on every Setup run)
-    if ($Src -ne $Root) {
-        # Setup.ps1 too: the monthly elevated -UpdateRules then runs from the protected copy, not the
-        # user-writable clone (anything unelevated can edit C:\Tools\FileGate)
-        foreach ($f in @('Setup.ps1', 'Watcher.ps1', 'Restore.ps1', 'FileGate-UI.ps1', 'Uninstall.ps1', 'sysmon-filegate.xml', 'config.example.json', 'rules\local-test.yar')) {
-            Copy-Item -LiteralPath (Join-Path $Src $f) -Destination (Join-Path $Root $f) -Force
+    if ($Here -ne $Root) {
+        # repo layout (src\, config\, rules\) -> flat install layout. Setup.ps1 too: the monthly elevated
+        # -UpdateRules then runs from the protected copy, not the user-writable clone.
+        $Repo = Split-Path -Parent $Here
+        $map = [ordered]@{
+            'src\Setup.ps1' = 'Setup.ps1'; 'src\Watcher.ps1' = 'Watcher.ps1'; 'src\Restore.ps1' = 'Restore.ps1'
+            'src\FileGate-UI.ps1' = 'FileGate-UI.ps1'; 'src\Uninstall.ps1' = 'Uninstall.ps1'
+            'config\sysmon-filegate.xml' = 'sysmon-filegate.xml'; 'config\config.example.json' = 'config.example.json'
+            'rules\local-test.yar' = 'rules\local-test.yar'
+        }
+        foreach ($f in $map.Keys) {
+            Copy-Item -LiteralPath (Join-Path $Repo $f) -Destination (Join-Path $Root $map[$f]) -Force
         }
         Write-Host "Program files copied to $Root." -ForegroundColor Green
     }

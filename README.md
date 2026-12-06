@@ -77,14 +77,14 @@ git clone https://github.com/<you>/FileGate.git C:\Tools\FileGate
 ```
 
 Then double-click **`Install.cmd`** in that folder (Windows asks for admin permission) — or run
-`.\Setup.ps1` from an elevated PowerShell. Setup asks for your VirusTotal key (Enter = skip) and
+`.\src\Setup.ps1` from an elevated PowerShell. Setup asks for your VirusTotal key (Enter = skip) and
 whether to exclude the Quarantine folder from Defender.
 
 The clone is just the **source**. Setup installs the program to
 `C:\Program Files\FileGate` — a location Windows already protects, so unelevated malware
 cannot rewrite, rename or replace the watcher that runs elevated. To update FileGate later:
-`git pull` in the clone, check `git status` shows no local changes you didn't make, then re-run
-`.\Setup.ps1`.
+`git pull` in the clone, check `git status` shows no local changes you didn't make, then double-click
+`Install.cmd` again.
 
 That is the whole install. Setup downloads everything else at install time (Sysmon with
 our config, official YARA binaries, the weekly YARA Forge core pack), compiles the rule
@@ -94,17 +94,25 @@ end-to-end. Nothing binary is committed to the repo.
 
 ### What's in the repo
 
-| File | What it is |
-|---|---|
-| `Install.cmd` | Double-click installer (asks for admin, runs `Setup.ps1`) |
-| `Setup.ps1` | Installs/updates to `C:\Program Files\FileGate`; `-UpdateRules` refreshes YARA rules |
-| `Watcher.ps1` | The background gate (starts at logon, elevated) |
-| `FileGate-UI.ps1` | The FileGate app window |
-| `Restore.ps1` | Releases a quarantined file (used by the app's Restore button) |
-| `Uninstall.ps1` | Removes everything (used by Settings → Apps → Uninstall) |
-| `sysmon-filegate.xml` | Sysmon rules: which file events get logged |
-| `config.example.json` | Default settings (copied to `config.json` at install) |
-| `rules/local-test.yar` | The self-test YARA rule |
+```
+FileGate/
+├─ Install.cmd               double-click installer (asks for admin, runs src\Setup.ps1)
+├─ README.md
+├─ src/
+│  ├─ Setup.ps1              installs/updates to C:\Program Files\FileGate; -UpdateRules refreshes YARA rules
+│  ├─ Watcher.ps1            the background gate (starts at logon, elevated)
+│  ├─ FileGate-UI.ps1        the FileGate app window
+│  ├─ Restore.ps1            releases a quarantined file (the app's Restore button)
+│  └─ Uninstall.ps1          removes everything (Settings -> Apps -> Uninstall)
+├─ config/
+│  ├─ config.example.json    default settings (copied to config.json at install)
+│  └─ sysmon-filegate.xml    Sysmon rules: which file events get logged
+└─ rules/
+   └─ local-test.yar         the self-test YARA rule
+```
+
+Setup installs these **flat** into `C:\Program Files\FileGate` (plus `bin\`, `Logs\`, `Quarantine\`,
+`Restored\`), so the installed paths in this README don't include `src\` or `config\`.
 
 Re-running Setup is safe (idempotent); it never overwrites your `config.json`.
 
