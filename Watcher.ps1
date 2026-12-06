@@ -184,7 +184,8 @@ function Test-ReparseFree([string]$p) {
             $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 if ($item.LinkType -eq 'Junction' -or $item.LinkType -eq 'SymbolicLink') { return $false }
-                # LinkType misses some redirects (e.g. a junction to \??\Volume{GUID}\...). Ask the tag:
+                # Belt and braces for link types LinkType doesn't name (it does report Volume-GUID junctions
+                # as Junction - verified). Ask the tag:
                 # name-surrogate bit 0x20000000 = redirects (junction 0xA0000003, symlink 0xA000000C);
                 # OneDrive cloud tags (0x9000701a) have it clear. Unreadable tag -> treat as a link.
                 $tag = Get-ReparseTag $cur
