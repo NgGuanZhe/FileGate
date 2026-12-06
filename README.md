@@ -13,8 +13,9 @@ ProgramData — FileGate checks it automatically:
    stealer) — restore it if you trust it.
 
 **Quarantined** = moved to `Quarantine\`, locked to Administrators-only, renamed so it
-can't be double-clicked, toast notification shown. Every quarantined file keeps a sidecar `.json` (original path, hash, reason), and
-`Restore.ps1` puts it back — nothing is ever pasted from a log into a shell.
+can't be double-clicked, toast notification shown. Every quarantined file keeps a sidecar
+`.json` (original path, hash, reason). Getting it back is one click in the **FileGate app**
+(Quarantine tab → Restore) — nothing is ever pasted from a log into a shell.
 
 Cracked-software policy: detections that are mostly *HackTool/PUP-class* (KMS activators,
 keygens) are **logged, not quarantined** — AV vendors flag those even when they're
@@ -34,11 +35,15 @@ Sysmon driver (Microsoft, kernel-level)
 Watcher.ps1 (PowerShell, starts at logon, ~5 s poll)
    ├─ tails the Sysmon event log (catches up after sleep/restart - 64 MB buffer)
    ├─ waits until no program is still writing the file (2-hour torrents are safe),
-   │  and follows download-manager renames (setup.exe.!qB -> setup.exe)
+   │  and follows download-manager renames (setup.exe.!qB -> setup.exe); a file that keeps
+   │  changing with no writer is checked after 10 min anyway
    ├─ YARA scan  → malware-family hit?  → QUARANTINE
    ├─ VT lookup  → 3+ engines + malware-class names? → QUARANTINE
    │              mostly HackTool/PUP names? → log only
-   └─ unknown executable → uploaded to VT → verdict later → maybe QUARANTINE
+   ├─ unknown executable → uploaded to VT → verdict later → maybe QUARANTINE
+   └─ writes Logs\status.json every 30 s for the FileGate app
+FileGate app (Start menu, runs as you, read-only)
+   └─ Status / Activity / Quarantine tabs; Restore asks Windows for admin permission
 ```
 
 - Whole-computer coverage, all filesystems (Event 11) **plus** browser downloads, which
@@ -72,8 +77,8 @@ git clone https://github.com/<you>/FileGate.git C:\Tools\FileGate
 ```
 
 Then double-click **`Install.cmd`** in that folder (Windows asks for admin permission) — or run
-`.\Setup.ps1` from an elevated PowerShell. Afterwards open **FileGate** from the Start menu: a small
-window with Status, Activity and Quarantine tabs (Restore button included).
+`.\Setup.ps1` from an elevated PowerShell. Setup asks for your VirusTotal key (Enter = skip) and
+whether to exclude the Quarantine folder from Defender.
 
 The clone is just the **source**. Setup installs the program to
 `C:\Program Files\FileGate` — a location Windows already protects, so unelevated malware
@@ -83,30 +88,56 @@ cannot rewrite, rename or replace the watcher that runs elevated. To update File
 
 That is the whole install. Setup downloads everything else at install time (Sysmon with
 our config, official YARA binaries, the weekly YARA Forge core pack), compiles the rule
-packs, registers a logon scheduled task, and drops a harmless self-test file to prove
-the pipeline end-to-end. Nothing binary is committed to the repo.
+packs, registers a logon scheduled task, adds a **FileGate** Start menu entry and a
+**Settings → Apps** entry, and drops a harmless self-test file to prove the pipeline
+end-to-end. Nothing binary is committed to the repo.
+
+### What's in the repo
+
+| File | What it is |
+|---|---|
+| `Install.cmd` | Double-click installer (asks for admin, runs `Setup.ps1`) |
+| `Setup.ps1` | Installs/updates to `C:\Program Files\FileGate`; `-UpdateRules` refreshes YARA rules |
+| `Watcher.ps1` | The background gate (starts at logon, elevated) |
+| `FileGate-UI.ps1` | The FileGate app window |
+| `Restore.ps1` | Releases a quarantined file (used by the app's Restore button) |
+| `Uninstall.ps1` | Removes everything (used by Settings → Apps → Uninstall) |
+| `sysmon-filegate.xml` | Sysmon rules: which file events get logged |
+| `config.example.json` | Default settings (copied to `config.json` at install) |
+| `rules/local-test.yar` | The self-test YARA rule |
 
 Re-running Setup is safe (idempotent); it never overwrites your `config.json`.
 
-## Step 0 — if you're replacing Kaspersky (this machine's history)
+## Step 0 — if you're replacing another antivirus
 
-FileGate assumes **Microsoft Defender real-time protection is ON**. While Kaspersky is
-installed, Defender sits passive. When the subscription lapses:
+FileGate assumes **Microsoft Defender real-time protection is ON**. While a third-party
+antivirus (e.g. Kaspersky) is installed, Defender sits passive and the FileGate app shows an
+orange warning banner. When you switch:
 
-1. Uninstall Kaspersky normally; then run Kaspersky's [`kavremover`](https://support.kaspersky.com/uni-install)
-   tool (leftover drivers/filters can keep Defender passive).
+1. Uninstall the other antivirus normally, then run its removal tool if it has one (Kaspersky:
+   [`kavremover`](https://support.kaspersky.com/uni-install)) — leftover drivers can keep Defender passive.
 2. Windows Security → Virus & threat protection → confirm real-time protection is on.
 3. `Get-MpComputerStatus | Select RealTimeProtectionEnabled` → should print `True`.
 
 ## Daily use
 
+Open **FileGate** from the Start menu:
+
+- **Status** — green *You are protected*, orange *Defender is off*, or red *not running*; VirusTotal
+  lookups used today, files quarantined and waiting.
+- **Activity** — every file checked and the result (Clean, Quarantined, Logged, Unknown to VirusTotal...).
+- **Quarantine** — what was caught and why; select one → **Restore selected...**.
+
+The app only reads; closing it doesn't stop protection (the watcher runs in the background).
+
 | Question | Answer |
 |---|---|
 | How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |
 | Something got quarantined. Now what? | Start menu → **FileGate** → Quarantine tab → select it → **Restore selected...** (Windows asks for admin permission). Or, from an elevated PowerShell: `& "$env:ProgramFiles\FileGate\Restore.ps1"` — it lists quarantined files with the reason; pick a number. The file is unlocked into `C:\Program Files\FileGate\Restored\`; then, from a **normal** window or File Explorer, copy it wherever you want (the script prints where it came from). Its hash is allowlisted, so FileGate won't quarantine your copy again. The admin step never writes outside the FileGate folder, so a junction planted in a user folder can't redirect it. |
-| False positive on a crack? | It stays on disk (logged only). If YARA quarantined something you trust, `Restore.ps1` puts it back. |
+| False positive on a crack? | Mostly-HackTool verdicts stay on disk (logged only). If something you trust was quarantined, restore it from the app — its hash is then allowlisted. |
 | Keeping rules current | Monthly, elevated: `& "$env:ProgramFiles\FileGate\Setup.ps1" -UpdateRules` (re-downloads the YARA Forge core pack + recompiles). Use the installed copy, not the clone: anything on your account can edit `C:\Tools\FileGate`. |
-| Did anything happen today? | `Get-Content "$env:ProgramFiles\FileGate\Logs\filegate-<today>.jsonl"` — every decision is one line (no admin needed to read logs). |
+| Did anything happen today? | The app's **Activity** tab. Raw log: `$env:ProgramFiles\FileGate\Logs\filegate-<today>.jsonl` — one line per decision (no admin needed to read). |
+| Updating FileGate | `git pull` in the clone, then double-click `Install.cmd` again (your `config.json` is kept). |
 
 ## Uninstall
 
@@ -121,11 +152,23 @@ Remove-Item "$env:ProgramFiles\FileGate" -Recurse -Force    # program, logs, qua
 # the C:\Tools\FileGate clone is just source - delete it whenever you like
 ```
 
-## Verified on
+## Testing it safely (no real malware needed)
 
-Windows 11 Pro 26H2 (build 26300), PowerShell 5.1. Windows 10 supported via an
-archived Microsoft-signed Sysmon build (auto-selected by Setup). Windows Home fully
-supported — nothing here needs Pro.
+| Test | Expected | How |
+|---|---|---|
+| Self-test | Quarantined (YARA path) + toast | Automatic at the end of Setup |
+| EICAR test file | Quarantined (VirusTotal path, ~60 engines) | Create it by hand: paste the EICAR string from eicar.org into Notepad, save as `eicar.com`. Your antivirus will grab it first unless the folder is excluded there — FileGate still sees it. |
+| AMTSO PUA test file | **Logged, not quarantined** (crack/HackTool policy) | amtso.org → Security Features Check → potentially unwanted application |
+| Restore | File appears in `Restored\`, not re-quarantined when copied | FileGate app → Quarantine → Restore selected... |
+
+For real samples, use **Windows Sandbox** (disposable VM, Windows Pro) — never your main system.
+
+## Platform
+
+Built on Windows 11 Pro with Windows PowerShell 5.1; the decision logic is covered by an
+automated test suite (kept out of this repo). Windows 10 is supported via an archived
+Microsoft-signed Sysmon build (auto-selected by Setup). Windows Home works — nothing here
+needs Pro.
 
 ## Roadmap (phase 2 — honeypot)
 
@@ -146,14 +189,18 @@ mechanisms. Planned after the core gate has run stable.
 - `Quarantine\` is excluded from Defender (so our verdicts stay inspectable and restores
   are possible). Quarantined files have ownership moved to Administrators so the
   downloading user cannot re-grant access from unelevated code. The quarantine move refuses
-  paths that pass through a junction/symlink and re-hashes the moved file; a file swapped
-  after detection stays in quarantine, flagged, and is never moved back by the elevated watcher. If you'd rather Defender delete
-  quarantined files, remove the exclusion.
+  paths that pass through a junction/symlink (OneDrive's cloud-file folders are allowed — they
+  don't redirect) and re-hashes the moved file; a file swapped after detection stays in
+  quarantine, flagged, and is never moved back by the elevated watcher. If you'd rather
+  Defender delete quarantined files, remove the exclusion.
 - The elevated scripts reset `PSModulePath` to the Windows/Program Files module folders before
   doing anything (PowerShell otherwise loads modules from your Documents folder first, so a planted
   module would run as admin), and call `icacls`/`powershell` by full path. VT uploads use a private
   copy that must hash-match the judged file, so a folder swapped for a junction can't make the
   watcher publish an admin-only file. The YARA download is pinned to its published SHA-256.
+- The FileGate app runs unelevated and only reads `Logs\` (the watcher writes `status.json`
+  there because users can't list `Quarantine\`). Its Restore button starts `Restore.ps1`
+  through the Windows admin prompt and passes only an 8-hex-character id, never a filename.
 - Quarantine is *move + strip inheritance + admins-only* — not encryption. An
   administrator can restore anything (via `Restore.ps1`); that's the point.
 - Sysmon runs as a boot-start kernel driver — standard Microsoft Sysinternals
