@@ -215,10 +215,9 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
               Text="Ctrl/Shift-click to pick several."/>
           </StackPanel>
           <Border DockPanel.Dock="Bottom" Margin="0,8,0,0" Padding="8" Background="#F5F5F5" BorderBrush="#DDD" BorderThickness="1">
-            <ScrollViewer MaxHeight="130" VerticalScrollBarVisibility="Auto">
-              <TextBlock x:Name="QuarFacts" TextWrapping="Wrap" Foreground="#333"
-                Text="Select a file to see its origin check: who signed it, which program created it, and where it was."/>
-            </ScrollViewer>
+            <TextBox x:Name="QuarFacts" IsReadOnly="True" TextWrapping="Wrap" BorderThickness="0" Background="Transparent" Foreground="#333"
+                     MaxHeight="130" VerticalScrollBarVisibility="Auto"
+                     Text="Select a file to see its origin check: who signed it, which program created it, and where it was."/>
           </Border>
           <DataGrid x:Name="GridQuar" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
                     SelectionMode="Extended" GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
@@ -261,8 +260,14 @@ $RoutineVerdicts = @('clean', 'cached', 'vanished')
 function Show-Activity($act) {
     $shown = @(if ($ui.ChkRoutine.IsChecked) { $act } else { $act | Where-Object { -not $_.Routine } })
     $keep = if ($ui.GridAct.SelectedItem) { $ui.GridAct.SelectedItem.Key } else { $null }
-    $ui.GridAct.ItemsSource = $shown
-    if ($keep) { foreach ($r in $shown) { if ($r.Key -eq $keep) { $ui.GridAct.SelectedItem = $r; break } } }
+    # swapping the list fires SelectionChanged (null, then the kept row): mute it, then update the
+    # details once - and only if they changed, so text you've highlighted to copy stays highlighted
+    $script:Reloading = $true
+    try {
+        $ui.GridAct.ItemsSource = $shown
+        if ($keep) { foreach ($r in $shown) { if ($r.Key -eq $keep) { $ui.GridAct.SelectedItem = $r; break } } }
+    } finally { $script:Reloading = $false }
+    Update-ActPane
     $ui.ActCount.Text = "Showing $($shown.Count) of $(@($act).Count) recent entries"
 }
 
@@ -350,8 +355,12 @@ function Update-View {
     Show-Activity $act
     # the 15 s refresh replaces the list: keep what you had selected (and the facts you're reading)
     $keep = @($ui.GridQuar.SelectedItems | ForEach-Object { $_.Id })
-    $ui.GridQuar.ItemsSource = $quar
-    foreach ($q in $quar) { if ($keep -contains $q.Id) { [void]$ui.GridQuar.SelectedItems.Add($q) } }
+    $script:Reloading = $true
+    try {
+        $ui.GridQuar.ItemsSource = $quar
+        foreach ($q in $quar) { if ($keep -contains $q.Id) { [void]$ui.GridQuar.SelectedItems.Add($q) } }
+    } finally { $script:Reloading = $false }
+    Update-QuarPane
     $ui.Footer.Text = "Updated $(Get-Date -Format 'HH:mm:ss')"
     return @{ running = $running; activity = $act.Count; quarantine = $quar.Count }
 }
@@ -360,22 +369,28 @@ $ui.BtnRefresh.Add_Click({ $null = Update-View })
 $ui.ChkRoutine.Add_Click({ Show-Activity $script:LastAct })
 $ui.BtnLogs.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$LogDir`"" })
 $ui.BtnRestored.Add_Click({ if (Test-Path -LiteralPath $RestoreDir) { Start-Process explorer.exe -ArgumentList "`"$RestoreDir`"" } })
-$ui.GridQuar.Add_SelectionChanged({
+function Update-QuarPane {
     $n = $ui.GridQuar.SelectedItems.Count; $ui.BtnRestore.IsEnabled = ($n -gt 0); $ui.BtnDelete.IsEnabled = ($n -gt 0)
     $it = $ui.GridQuar.SelectedItem
-    $ui.QuarFacts.Text = if (-not $it) { 'Select a file to see its origin check.' }
+    $t = if (-not $it) { 'Select a file to see its origin check.' }
         elseif (@($it.Facts).Count) { "$($it.Name): $($it.Origin)`n  - " + (@($it.Facts) -join "`n  - ") + "`nThis describes where the file came from. It is not proof the file is safe." }
         else { "$($it.Name): not checked yet - the watcher checks it within a minute." }
-    if ($it -and $n -gt 1) { $ui.QuarFacts.Text = "(showing the first of $n selected files)`n" + $ui.QuarFacts.Text }
-})
-$ui.GridAct.Add_SelectionChanged({
+    if ($it -and $n -gt 1) { $t = "(showing the first of $n selected files)`n" + $t }
+    if ($ui.QuarFacts.Text -cne $t) { $ui.QuarFacts.Text = $t }   # same text: leave it (keeps your highlight)
+}
+function Update-ActPane {
     $it = $ui.GridAct.SelectedItem
-    $ui.ActFacts.Text = if ($it) { Get-ActDetails $it } else { 'Click an entry to see everything FileGate logged about it.' }
-    $ui.BtnActVt.IsEnabled = [bool]($it -and [string]$it.Raw.sha256 -match '^[0-9a-fA-F]{64}$')
-})
+    $t = if ($it) { Get-ActDetails $it } else { 'Click an entry to see everything FileGate logged about it.' }
+    if ($ui.ActFacts.Text -cne $t) { $ui.ActFacts.Text = $t }
+    $ui.BtnActVt.IsEnabled = [bool]($it -and [string]$it.Raw.sha256 -match '\A[0-9a-fA-F]{64}\z')
+}
+$ui.GridQuar.Add_SelectionChanged({ if (-not $script:Reloading) { Update-QuarPane } })
+$ui.GridAct.Add_SelectionChanged({ if (-not $script:Reloading) { Update-ActPane } })
 $ui.BtnActVt.Add_Click({
     $sha = [string]$ui.GridAct.SelectedItem.Raw.sha256
-    if ($sha -match '^[0-9a-fA-F]{64}$') { Start-Process "https://www.virustotal.com/gui/file/$($sha.ToLower())" }   # validated hex only: never a crafted URL
+    if ($sha -notmatch '\A[0-9a-fA-F]{64}\z') { return }   # validated hex only: never a crafted URL
+    try { Start-Process "https://www.virustotal.com/gui/file/$($sha.ToLower())" -ErrorAction Stop }
+    catch { [void][Windows.MessageBox]::Show("Could not open your browser: $($_.Exception.Message)", 'FileGate') }
 })
 $ui.BtnSelAll.Add_Click({ $ui.GridQuar.SelectAll(); $ui.GridQuar.Focus() | Out-Null })
 
@@ -438,10 +453,12 @@ if ($NoShow) {
     $hidden = @($ui.GridAct.ItemsSource).Count
     $ui.ChkRoutine.IsChecked = $true; Show-Activity $script:LastAct
     $ui.GridAct.SelectedIndex = 0
-    $null = Update-View   # refresh must keep the selection
+    $ui.ActFacts.Select(0, 5)
+    $null = Update-View   # refresh must keep the selection and your highlight
+    "actHighlight=$($ui.ActFacts.SelectionLength)"
     "act=$($ui.GridAct.SelectedIndex) vtBtn=$($ui.BtnActVt.IsEnabled) actDetails=$($ui.ActFacts.Text -replace "`n", ' || ')"
     "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count) today=$($ui.StToday.Text)"
-    if (@($ui.GridQuar.ItemsSource).Count) { $ui.GridQuar.SelectedIndex = 0; "facts=$($ui.QuarFacts.Text)"; $null = Update-View; "kept=$($ui.GridQuar.SelectedItems.Count) factsAfter=$($ui.QuarFacts.Text.Split("`n")[0])" }; return
+    if (@($ui.GridQuar.ItemsSource).Count) { $ui.GridQuar.SelectedIndex = 0; "facts=$($ui.QuarFacts.Text)"; $ui.QuarFacts.Select(0, 5); $null = Update-View; "quarHighlight=$($ui.QuarFacts.SelectionLength)"; "kept=$($ui.GridQuar.SelectedItems.Count) factsAfter=$($ui.QuarFacts.Text.Split("`n")[0])" }; return
 }
 $timer.Start()
 $null = $win.ShowDialog()
