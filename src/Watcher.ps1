@@ -696,15 +696,36 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         # Record the generation before the scan. VT can finish after an administrator updates the rules.
         $scanRules = [string](Get-RulesStamp)
         $yara = Invoke-Yara $path (Join-Path $RulesDir 'core.bin')
-        $hold.Dispose()   # verdict bytes fixed; the move below needs the file free
-        $soft = @()
+        $soft = @(); $hard = @(); $signer = $null
         if ($yara) {
             $hard = @($yara.hits | Where-Object { -not (Test-LogOnlyToken $_) })
             $soft = @($yara.hits | Where-Object { Test-LogOnlyToken $_ })
+            if ($hard.Count -gt 0 -and $Config.vt_api_key) {
+                # read while $hold still denies writers: the signature checked belongs to the scanned bytes
+                try { $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop; if ($sig.Status -eq 'Valid') { $signer = [string]$sig.SignerCertificate.Subject } } catch { }
+            }
+        }
+        $hold.Dispose()   # verdict bytes fixed; the move below needs the file free
+        if ($yara) {
             if ($hard.Count -gt 0) {
+                $reason = "YARA malware rule: " + ($hard -join ', ')
+                if ($signer) {
+                    # validly signed: VT gets a second opinion (signed installers do trip single rules).
+                    # Allowed ONLY on a definite VT clean; unknown hash (fresh stolen-key build), no quota,
+                    # offline -> quarantine as before. Cached 7 days / until a rule update, then re-checked.
+                    $v = Get-VtVerdict $sha
+                    if ($v -and $v -isnot [string] -and (Get-VtAction $v) -eq 'clean') {
+                        Set-CacheVerdict $sha 'signed-vt-clean' $scanRules
+                        $why = "$reason - but validly signed ($signer) and VirusTotal clean ($($v.malicious) engines)"
+                        Write-Log 'warn' "signed file matched YARA, VT clean - allowed: $path" @{ verdict = 'signed-vt-clean'; reason = $why; sha256 = $sha; yara = @($hard); vt = $v.malicious; signer = $signer; image = $image }
+                        Send-Toast 'FileGate: signed file allowed' "$(Split-Path $path -Leaf) matched a YARA rule but is signed and VirusTotal-clean; see Activity"
+                        return
+                    }
+                    $reason += " (signed by $signer, but VirusTotal " + $(if ($v -eq 'NotFound') { 'has never seen it' } elseif ($v -and $v -isnot [string]) { "flags it: $($v.malicious) engines" } else { 'unavailable' }) + ')'
+                }
                 # cached even if the move failed: the retry then contains these bytes directly
                 Set-CacheVerdict $sha 'yara-quarantined'
-                $null = Invoke-Quarantine $path $sha ("YARA malware rule: " + ($hard -join ', ')) $image $isPe
+                $null = Invoke-Quarantine $path $sha $reason $image $isPe
                 return
             }
             if ($soft.Count -gt 0) {

@@ -61,7 +61,10 @@ FileGate app (Start menu, runs as you, read-only)
   | Validly signed executable, not downloaded, in `C:\Windows`, `C:\Program Files*` or `AppData` app folders (Windows/app updates, installers) — except Temp and the user-writable `C:\Windows` spots | ✓ | — |
 
   A known-malware hash seen again (second copy, re-extracted zip) is quarantined instantly
-  with no VT lookup. When VT is offline or the quota is spent, files wait in a retry queue.
+  with no VT lookup. A YARA malware-rule match quarantines straight away — unless the file is
+  validly signed: then VT gets a second opinion, and only a definite VT clean lets it through
+  (logged and shown as a pop-up; re-checked after 7 days). Unknown to VT, no key or no quota →
+  quarantined as usual. When VT is offline or the quota is spent, files wait in a retry queue.
   No key = YARA-only mode (still useful).
 - Privacy: YARA is fully local. VirusTotal lookups send only the file's hash. **Uploading** unknown
   executables is **off by default** — Setup asks (VirusTotal shares uploaded files with security

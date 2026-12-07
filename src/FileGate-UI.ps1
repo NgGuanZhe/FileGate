@@ -227,6 +227,7 @@ $Friendly = @{
     'quarantine-refused' = 'NOT quarantined (link)'; 'reparse-refused' = 'Suspicious folder swap'
     'quarantined-acl-failed' = 'Quarantined (lock failed)'; 'quarantine-aborted' = 'Quarantine aborted'
     'logonly' = 'Logged (HackTool/PUP)'; 'cached' = 'Already checked (same file)'; 'restored' = 'Restored (by you)'; 'deleted' = 'Deleted (by you)'; 'excluded' = 'Skipped (excluded folder)'
+    'signed-vt-clean' = 'Allowed (signed, VT clean)'
 }
 
 function Get-LocalTime([string]$iso) {
