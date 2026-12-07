@@ -411,6 +411,11 @@ if (-not $UpdateRules) {
     for ($i = 0; $i -lt 300 -and -not $passed -and ($i - $quietSince) -lt 45; $i++) {
         Start-Sleep -Seconds 2
         $size = & $logSize; if ($size -ne $lastSize) { $lastSize = $size; $quietSince = $i }
+        if ($i % 5 -eq 4) {   # progress every 10 s, so a long catch-up doesn't look like a hang
+            $quiet = ($i - $quietSince) * 2
+            if ($quiet -lt 10) { Write-Host "  $(($i + 1) * 2) s: FileGate is still working through files (usually ones it missed while it was off) - please wait, up to 10 min" -ForegroundColor DarkGray }
+            else { Write-Host "  $(($i + 1) * 2) s: no FileGate activity for $quiet s - giving up at 90 s of no activity" -ForegroundColor Yellow }
+        }
         $qf = @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter "*filegate-selftest-$stamp*.quarantined" -File -Force -ErrorAction SilentlyContinue)
         # complete containment: moved, recorded (sidecar) and admin-owned
         $passed = (-not (Test-Path -LiteralPath $testPath)) -and $qf.Count -eq 1 -and
