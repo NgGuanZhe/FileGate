@@ -56,9 +56,17 @@ function Get-Health($st, [bool]$running) {
         return @{ level = 'warn'; color = '#EF6C00'; title = 'Protected - with a warning'
                   sub = 'Microsoft Defender real-time protection is ' + $(if ($st.defenderRtp -eq $false) { 'off' } else { 'not confirmed' }) + '. FileGate is a second gate, not a replacement.' }
     }
-    if ($st.sysmon -eq $false -or $st.yara -eq $false) {
+    if ($st.sysmon -ne $true) {   # missing = unknown = not green
         return @{ level = 'warn'; color = '#EF6C00'; title = 'Protected - with a warning'
-                  sub = $(if ($st.sysmon -eq $false) { 'Sysmon (the file sensor) is not running - new files are not being seen. Re-run Setup.' } else { 'YARA''s last scan failed - only VirusTotal is checking files. A very large file (e.g. an ISO) can time out; this clears on the next scan. If it stays, re-run Setup.' }) }
+                  sub = 'Sysmon (the file sensor) is not confirmed running - new files may not be seen. Re-run Setup.' }
+    }
+    if ($st.yara -ne $true) {
+        if ($st.vtKey -eq $true) {
+            return @{ level = 'warn'; color = '#EF6C00'; title = 'Protected - with a warning'
+                      sub = 'YARA''s last scan failed - only VirusTotal is checking files. A very large file (e.g. an ISO) can time out; this clears on the next scan. If it stays, re-run Setup.' }
+        }
+        return @{ level = 'warn'; color = '#EF6C00'; title = 'FileGate cannot scan files right now'
+                  sub = 'YARA''s last scan failed and there is no VirusTotal key - only Defender is checking files. If it stays, re-run Setup.' }
     }
     return @{ level = 'ok'; color = '#2E7D32'; title = 'You are protected'; sub = 'FileGate is watching new files across the whole computer.' }
 }
@@ -216,7 +224,7 @@ $Friendly = @{
     'allowlisted' = 'Allowed (you restored it)'; 'vanished' = 'Removed before check'; 'unchecked' = 'Not checked'
     'quarantine-refused' = 'NOT quarantined (link)'; 'reparse-refused' = 'Suspicious folder swap'
     'quarantined-acl-failed' = 'Quarantined (lock failed)'; 'quarantine-aborted' = 'Quarantine aborted'
-    'logonly' = 'Logged (HackTool/PUP)'; 'cached' = 'Already checked (same file)'; 'restored' = 'Restored (by you)'
+    'logonly' = 'Logged (HackTool/PUP)'; 'cached' = 'Already checked (same file)'; 'restored' = 'Restored (by you)'; 'excluded' = 'Skipped (excluded folder)'
 }
 
 function Get-LocalTime([string]$iso) {

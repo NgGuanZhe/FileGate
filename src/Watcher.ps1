@@ -639,6 +639,8 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
     if ($created -is [datetime]) { $c = $created.ToUniversalTime() }
     elseif ($created) { try { $c = [datetime]::Parse([string]$created, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal,AssumeUniversal') } catch { } }
     $script:LogCtx = @{ path = $path; created = $c }
+    # exclusions apply to queued work too (retries, deferred VT checks, state from before a config change)
+    if (Test-Excluded $path) { Write-Log 'info' "excluded (exclude_paths) - not checked: $path" @{ verdict = 'excluded' }; return }
     try {
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Log 'info' "vanished before processing (likely Defender): $path" @{ verdict = 'vanished'; image = $image }
@@ -931,13 +933,21 @@ function Invoke-PendingStep {
 }
 
 # ---------------------------------------------------------------- startup
-# single instance: exclusive lock in the admin-only install dir
+# single instance: exclusive lock in the admin-only .private\ (users can't open it, so they can't squat it)
 try {
-    $script:LockStream = [IO.File]::Open((Join-Path $Root 'watcher.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $script:InstanceLock = [IO.File]::Open((Join-Path $Root '.private\watcher.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 } catch {
-    Write-Log 'info' 'another watcher instance holds the lock - exiting'
-    exit 0
+    if ($_.Exception.InnerException.HResult -eq -2147024864 -or $_.Exception.HResult -eq -2147024864) {   # sharing violation
+        Write-Log 'info' 'another watcher instance holds the lock - exiting'
+        exit 0
+    }
+    Write-Log 'error' "cannot take the instance lock - not starting: $($_.Exception.Message)"
+    exit 1
 }
+# Logs-readable "alive" signal for the unelevated app/tray (they probe it for a sharing violation).
+# Not the instance lock: a user program squatting it only makes the app show "looks stuck" later.
+try { $script:LockStream = [IO.File]::Open((Join-Path $Root 'watcher.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+catch { Write-Log 'warn' "watcher.lock held by another process - the app may misreport status: $($_.Exception.Message)" }
 
 # Defender must be the blocking layer - FileGate only gates after the fact
 try {
@@ -1012,8 +1022,10 @@ while ($true) {
                 $path = Get-BasePath $path                 # strip ":Zone.Identifier"
                 if ($path.ToLower().StartsWith($SelfRoot) -and -not $path.ToLower().StartsWith($SelfTestDir)) { continue }   # our own files
                 if (Test-Excluded $path) { continue }                     # your exclude_paths
-                # deleted files: can't run from the bin; restoring one re-creates it (and re-checks it) at its old path
-                if ($path.ToLower().Contains('\$recycle.bin\')) { continue }
+                # Recycle Bin noise: deleting a file RENAMES it (no Event 11) and writes a small $I metadata
+                # record with the same extension. Skip only those records, only in the real per-volume bin -
+                # a "$Recycle.Bin" folder elsewhere, or any other file in the bin, is checked like any file.
+                if ($path -match '^[a-z]:\\\$recycle\.bin\\[^\\]+\\\$i[^\\]*$') { continue }
                 $isPe = ($ev.Id -eq 29)                    # Sysmon saw a PE header: gate regardless of extension
                 $ext = [IO.Path]::GetExtension((Get-FinalName $path)).ToLower()
                 if (-not $isPe -and @($Config.gated_extensions) -notcontains $ext) { continue }

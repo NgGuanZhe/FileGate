@@ -378,7 +378,7 @@ if (-not $UpdateRules) {
     # swap in the new version: close any running icon (else the new one sees it and exits)
     Stop-ScheduledTask -TaskName 'FileGate Tray' -ErrorAction SilentlyContinue
     Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*FileGate-UI.ps1*-Tray*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Where-Object { $_.CommandLine -like "*-File*`"$Root\FileGate-UI.ps1`" -Tray*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-ScheduledTask -TaskName 'FileGate Tray'
     Write-Host 'Status icon started (notification area - click ^ by the clock).' -ForegroundColor Green
     # Settings -> Apps entry with a normal Uninstall button
