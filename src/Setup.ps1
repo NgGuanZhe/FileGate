@@ -309,14 +309,15 @@ if (-not $UpdateRules) {
 }
 
 # ---------------------------------------------------------------- scheduled task
-# Hidden PowerShell goes through "conhost.exe --headless": with Windows Terminal as the default
-# terminal (Win11), -WindowStyle Hidden still opens a terminal window - and closing it would kill
-# the process. Headless conhost never opens one (verified).
+# UNELEVATED hidden PowerShell (tray, app) goes through "conhost.exe --headless": with Windows
+# Terminal as the default terminal (Win11), -WindowStyle Hidden still opens a terminal window and
+# closing it kills the process. The ELEVATED watcher runs powershell.exe directly: Windows Terminal
+# never hosts elevated programs, and wrapping it would make Stop-ScheduledTask kill only conhost -
+# leaving the watcher orphaned (still running, and its YARA child processes failing 0xC0000142).
 $conhost = "$env:SystemRoot\System32\conhost.exe"
-$psExe   = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 if (-not $UpdateRules) {
-    $action = New-ScheduledTaskAction -Execute $conhost `
-        -Argument "--headless `"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Root\Watcher.ps1`""
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Root\Watcher.ps1`""
     # ExecutionTimeLimit 0 = no 72h default kill: the watcher is meant to run until logoff
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -338,6 +339,10 @@ if (-not $UpdateRules) {
         Start-Sleep -Seconds 2
         Write-Host 'Stopped the running watcher to load the new version.' -ForegroundColor DarkGray
     }
+    # plus any watcher left running outside the task (e.g. orphaned by the 3.5 conhost wrapper)
+    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*-File*`"$Root\Watcher.ps1`"*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
     Start-ScheduledTask -TaskName 'FileGate'
     Write-Host 'Watcher started.' -ForegroundColor Green
 
