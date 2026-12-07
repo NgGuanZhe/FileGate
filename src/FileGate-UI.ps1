@@ -94,7 +94,7 @@ $Friendly = @{
     'allowlisted' = 'Allowed (you restored it)'; 'vanished' = 'Removed before check'; 'unchecked' = 'Not checked'
     'quarantine-refused' = 'NOT quarantined (link)'; 'reparse-refused' = 'Suspicious folder swap'
     'quarantined-acl-failed' = 'Quarantined (lock failed)'; 'quarantine-aborted' = 'Quarantine aborted'
-    'logonly' = 'Logged (HackTool/PUP)'; 'cached' = 'Already checked (same file)'
+    'logonly' = 'Logged (HackTool/PUP)'; 'cached' = 'Already checked (same file)'; 'restored' = 'Restored (by you)'
 }
 
 function Get-LocalTime([string]$iso) {

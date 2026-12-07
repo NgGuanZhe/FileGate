@@ -128,6 +128,16 @@ if (Test-Path -LiteralPath $allowPath) {
 $allow[$sha] = @{ name = $leaf; restoredTime = (Get-Date).ToUniversalTime().ToString('o') }
 $allow | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $allowPath -Encoding UTF8
 
+# record it in the activity log (same daily JSONL the watcher writes; shown in the app's Activity tab)
+try {
+    $shown = if ($origPath) { $origPath } else { $dest }
+    [ordered]@{
+        ts = (Get-Date).ToUniversalTime().ToString('o'); level = 'info'; msg = "RESTORED by user: $shown"
+        verdict = 'restored'; path = $shown; sha256 = $sha; restoredTo = $dest
+        reason = $(if ($meta) { "was quarantined for: $($meta.reason)" } else { '' })
+    } | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $Root ('Logs\filegate-{0:yyyyMMdd}.jsonl' -f (Get-Date))) -Encoding UTF8
+} catch { Write-Host 'WARN: could not write the activity log entry.' -ForegroundColor Yellow }
+
 Write-Host ''
 Write-Host "Released to: $dest" -ForegroundColor Green
 Write-Host 'Next, from a NORMAL (not admin) window or File Explorer, copy it where you want it:'
