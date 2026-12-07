@@ -40,6 +40,10 @@ function Test-WatcherRunning($st) {
 
 function Get-Health($st, [bool]$running) {
     # one place decides green/orange/red, for the window banner and the tray icon alike
+    if (-not $running -and (Test-Path -LiteralPath (Join-Path $LogDir 'turned-off.txt'))) {
+        return @{ level = 'paused'; color = '#C62828'; title = 'FileGate is turned off'
+                  sub = 'You turned it off - new files are not being checked. Use "FileGate On-Off" (Start menu or the tray icon) to turn it back on; files created meanwhile are checked then.' }
+    }
     if (-not $running) {
         return @{ level = 'off'; color = '#C62828'; title = 'FileGate is not running'
                   sub = 'New files are not being checked. If you turned it off, use "FileGate On-Off" in the Start menu. Otherwise sign out and back in, or re-run Setup.' }
@@ -68,14 +72,31 @@ if ($Tray) {
     $created = $false
     $mutex = New-Object Threading.Mutex($true, 'Local\FileGate-Tray', [ref]$created)
     if (-not $created -and -not $NoShow) { return }   # already showing
-    function New-DotIcon([string]$hex) {
-        $b = New-Object Drawing.Bitmap 16, 16
+    function New-ShieldIcon([string]$hex, [string]$mark) {
+        # 32x32 shield (Windows scales it to the tray size) with a white symbol
+        $b = New-Object Drawing.Bitmap 32, 32
         $g = [Drawing.Graphics]::FromImage($b); $g.SmoothingMode = 'AntiAlias'
-        $g.FillEllipse((New-Object Drawing.SolidBrush ([Drawing.ColorTranslator]::FromHtml($hex))), 1, 1, 14, 14)
+        $shield = New-Object Drawing.Drawing2D.GraphicsPath
+        $shield.AddLine(16, 1, 29, 5); $shield.AddLine(29, 5, 29, 14)
+        $shield.AddBezier(29, 14, 29, 22, 23, 28, 16, 31)
+        $shield.AddBezier(16, 31, 9, 28, 3, 22, 3, 14)
+        $shield.AddLine(3, 14, 3, 5); $shield.CloseFigure()
+        $g.FillPath((New-Object Drawing.SolidBrush ([Drawing.ColorTranslator]::FromHtml($hex))), $shield)
+        $g.DrawPath((New-Object Drawing.Pen ([Drawing.Color]::FromArgb(110, 0, 0, 0)), 1.5), $shield)
+        $pen = New-Object Drawing.Pen ([Drawing.Color]::White), 3.6
+        $pen.StartCap = 'Round'; $pen.EndCap = 'Round'; $pen.LineJoin = 'Round'
+        $white = New-Object Drawing.SolidBrush ([Drawing.Color]::White)
+        switch ($mark) {
+            'check' { $g.DrawLines($pen, [Drawing.PointF[]]@((New-Object Drawing.PointF 9.5, 15.5), (New-Object Drawing.PointF 14, 20.5), (New-Object Drawing.PointF 22.5, 10.5))) }
+            'bang'  { $g.DrawLine($pen, 16, 8.5, 16, 17); $g.FillEllipse($white, 13.8, 20.5, 4.4, 4.4) }
+            'cross' { $g.DrawLine($pen, 11, 10, 21, 20); $g.DrawLine($pen, 21, 10, 11, 20) }
+            'pause' { $g.FillRectangle($white, 11, 9, 3.8, 12); $g.FillRectangle($white, 17.2, 9, 3.8, 12) }
+        }
         $g.Dispose()
         return [Drawing.Icon]::FromHandle($b.GetHicon())
     }
-    $icons = @{ ok = New-DotIcon '#2E7D32'; warn = New-DotIcon '#EF6C00'; off = New-DotIcon '#C62828' }
+    $icons = @{ ok = New-ShieldIcon '#2E7D32' 'check'; warn = New-ShieldIcon '#EF6C00' 'bang'
+                off = New-ShieldIcon '#C62828' 'cross'; paused = New-ShieldIcon '#C62828' 'pause' }
     $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $ni = New-Object Windows.Forms.NotifyIcon
     $openApp = { Start-Process $ps -WorkingDirectory $env:SystemRoot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', "`"$(Join-Path $Root 'FileGate-UI.ps1')`"") }
@@ -94,7 +115,7 @@ if ($Tray) {
         $ni.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))   # NotifyIcon tooltips max 63 chars
         # pop-up when protection drops (not on the first check, not when it recovers)
         if ($script:trayLevel -and $h.level -ne 'ok' -and $h.level -ne $script:trayLevel) {
-            $ni.ShowBalloonTip(8000, 'FileGate', $h.title, $(if ($h.level -eq 'off') { 'Error' } else { 'Warning' }))
+            $ni.ShowBalloonTip(8000, 'FileGate', $h.title, $(switch ($h.level) { 'off' { 'Error' } 'paused' { 'Info' } default { 'Warning' } }))
         }
         $script:trayLevel = $h.level
     }

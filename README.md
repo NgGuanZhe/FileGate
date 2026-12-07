@@ -145,8 +145,8 @@ Open **FileGate** from the Start menu:
 
 The app only reads; closing it doesn't stop protection (the watcher runs in the background).
 
-A **coloured dot** in the notification area (the ^ hidden-icons flyout by the clock) shows the same
-status at a glance — green / orange / red — with a pop-up if protection drops. Double-click opens
+A **shield icon** in the notification area (the ^ hidden-icons flyout by the clock) shows the same
+status at a glance — green ✓, orange !, red ✕ (not running) or red ⏸ (you turned it off) — with a pop-up if protection drops. Double-click opens
 the app; right-click → open, turn on/off, or hide it until next sign-in. Drag it onto the taskbar to
 keep it always visible.
 

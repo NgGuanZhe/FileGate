@@ -978,6 +978,8 @@ if (-not $script:State) {
 }
 
 Write-Log 'info' "watcher started (rev $FileGateVersion)"
+# running again = not "turned off" any more (however it was started: On-Off, Setup, sign-in)
+Remove-Item -LiteralPath (Join-Path $LogDir 'turned-off.txt') -Force -ErrorAction SilentlyContinue
 if (@($Config.exclude_paths).Count) { Write-Log 'info' ("excluded folders (never checked): " + ($Config.exclude_paths -join ', ')) }
 Repair-Quarantine
 # YARA health starts unverified: one harmless probe so the dashboard reflects a real scan
