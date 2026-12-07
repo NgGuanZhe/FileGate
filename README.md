@@ -145,6 +145,7 @@ Open **FileGate** from the Start menu:
   whichever is missing (or *looks stuck*); red *not running*.
 - **Activity** — every file checked and the result (Clean, Quarantined, Logged, Unknown to VirusTotal...).
 - **Quarantine** — what was caught and why. Select one or several (Ctrl/Shift-click, or **Select all**) → **Restore selected...** or **Delete selected permanently...** — one admin prompt for the lot. Deleted files are gone for good; their malware verdict stays remembered, so a fresh copy is still quarantined.
+  **Origin check** (column + details under the list): who signed the file, which program created it and who signed *that*, whether both name the same publisher (exact organisation + country from the certificates — no lists, no web lookups, no fuzzy matching), whether it was downloaded, and where it was. "Matches a normal *X* update" only when every one of those checks holds; anything it can't check it says so. It describes where a file came from, not that it's safe — a vendor's own hijacked updater (3CX, 2023) would pass it.
 
 The app only reads; closing it doesn't stop protection (the watcher runs in the background).
 

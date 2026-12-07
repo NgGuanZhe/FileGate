@@ -864,6 +864,59 @@ function Get-QuarId([string]$name) {
     return (-join ($b[0..7] | ForEach-Object { $_.ToString('x2') }))
 }
 
+function Get-SignerInfo([string]$p) {
+    # programs only: a script's signature depends on its extension, which quarantine renames away
+    $pe = $false
+    try { $fs = [IO.File]::OpenRead($p); try { $pe = ($fs.ReadByte() -eq 0x4D -and $fs.ReadByte() -eq 0x5A) } finally { $fs.Dispose() } } catch { return @{ state = 'unreadable' } }
+    if (-not $pe) { return @{ state = 'not-program' } }
+    try { $s = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop } catch { return @{ state = 'unreadable' } }
+    $subj = [string]$s.SignerCertificate.Subject
+    # publisher = the CA-verified organisation (O=) + country (C=); CN= only when a cert has no O=.
+    # Exact comparison, no fuzzy matching: "Overwolf Software LLC" is NOT "Overwolf Ltd".
+    $get = { param($k) if ($subj -match "(?:^|,\s*)$k=(?:`"((?:[^`"]|`"`")*)`"|([^,]*))") { if ($Matches[1]) { $Matches[1] -replace '""', '"' } else { $Matches[2].Trim() } } }
+    $org = & $get 'O'; if (-not $org) { $org = & $get 'CN' }
+    return @{ state = [string]$s.Status; subject = $subj; org = [string]$org; id = "$org|$(& $get 'C')" }
+}
+
+function Get-OriginEvidence([string]$file, [string]$origPath, [string]$image) {
+    # Facts about where a quarantined file came from, for the Quarantine tab. Each line is something
+    # checked right now; "can't check" when it couldn't be. ORIGIN, not proof of safety: malware shipped
+    # through a vendor's own signed updater (3CX, 2023) passes every one of these.
+    $facts = New-Object System.Collections.Generic.List[string]
+    $f = Get-SignerInfo $file
+    $sigText = { param($i) switch ($i.state) {
+        'Valid'        { "signed by $($i.org) - valid ($($i.subject))" }
+        'NotSigned'    { 'not signed' }
+        'HashMismatch' { 'SIGNATURE BROKEN - changed after it was signed' }
+        'not-program'  { 'not a program - signature not checked' }
+        'unreadable'   { 'signature could not be read' }
+        default        { "signature not trusted by Windows ($($i.state))" }
+    } }
+    $facts.Add('File: ' + (& $sigText $f))
+    $c = $null
+    if (-not $image) { $facts.Add('Created by: not recorded') }
+    # never touch a network path from this elevated process: it would send this PC's login to that server
+    elseif ($image.StartsWith('\\') -or $image -notmatch '^[A-Za-z]:\\' -or $(try { [IO.DriveInfo]::new($image.Substring(0, 1)).DriveType -eq 'Network' } catch { $true })) { $facts.Add($(if ($image.Contains('\')) { "Created by: $image - a network or unusual path, not checked" } else { "Created by: $image (a Windows system process - no program file to check)" })) }
+    elseif (-not (Test-Path -LiteralPath $image -PathType Leaf)) { $facts.Add("Created by: $image - no longer on disk, can't check it") }
+    else { $c = Get-SignerInfo $image; $facts.Add("Created by: $image - " + (& $sigText $c)) }
+    $same = $f.state -eq 'Valid' -and $c -and $c.state -eq 'Valid' -and $f.id -eq $c.id
+    if ($f.state -eq 'Valid' -and $c -and $c.state -eq 'Valid') {
+        $facts.Add($(if ($same) { 'Same publisher as the program that created it' } else { "DIFFERENT publisher from the program that created it ($($f.org) vs $($c.org))" }))
+    }
+    $motw = Test-Motw $file
+    if ($motw) { $facts.Add('Downloaded from the internet (mark-of-the-web)') }
+    $l = $origPath.ToLower(); $place = 'other'
+    foreach ($s in @($Config.vt_signed_skip_paths) + 'c:\programdata\') { if ($l.Contains($s)) { $place = 'app' } }
+    foreach ($w in '\appdata\local\temp\', 'c:\windows\temp\', 'c:\windows\tasks\', 'c:\windows\tracing\', '\spool\drivers\color\', '\downloads\', '\desktop\') { if ($l.Contains($w)) { $place = 'risky' } }
+    try { if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($origPath)).DriveType -eq 'Removable') { $place = 'risky' } } catch { }
+    $facts.Add('Location: ' + $(switch ($place) { 'app' { 'a program/app folder' } 'risky' { 'a download, temp, desktop or removable-drive spot' } default { 'neither a program folder nor a download/temp spot' } }))
+    $facts.Add('Checked ' + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
+    $summary = if ($f.state -eq 'HashMismatch' -or ($c -and $c.state -eq 'HashMismatch')) { 'Warning signs: a broken signature - do not restore' }
+               elseif ($same -and $place -eq 'app' -and -not $motw) { "Matches a normal $($f.org) update (origin only, not proof it's safe)" }
+               else { "Doesn't match a normal update - check before restoring" }
+    return @{ summary = $summary; facts = @($facts) }
+}
+
 function Write-Status {
     # Logs\status.json: read by the unelevated FileGate window (it cannot list the admin-only
     # Quarantine\ itself). Single writer = this elevated watcher; the window only reads.
@@ -877,12 +930,23 @@ function Write-Status {
         $q = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
             $m = $null
             try { $m = Get-Content -LiteralPath ($_.FullName + '.json') -Raw | ConvertFrom-Json } catch { }
+            # origin evidence: gathered once (also for files quarantined before this version), kept in the record
+            if ($m -and $m.originalPath -and -not $m.evidence) {
+                try {
+                    $m | Add-Member -NotePropertyName evidence -NotePropertyValue (Get-OriginEvidence $_.FullName ([string]$m.originalPath) ([string]$m.image)) -Force
+                    $sc = $_.FullName + '.json'
+                    $m | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ($sc + '.tmp') -Encoding UTF8 -ErrorAction Stop
+                    Move-Item -LiteralPath ($sc + '.tmp') -Destination $sc -Force -ErrorAction Stop
+                } catch { Write-Log 'warn' "origin check failed: $($_.Exception.Message)" }
+            }
             [ordered]@{
                 id           = Get-QuarId $_.Name             # the ONLY thing the app passes to Restore.ps1
                 name         = if ($m -and $m.originalPath) { Split-Path ([string]$m.originalPath) -Leaf } else { $_.Name }
                 reason       = if ($m) { [string]$m.reason } else { '' }
                 time         = if ($m) { [string]$m.quarantinedTime } else { $_.LastWriteTimeUtc.ToString('o') }
                 originalPath = if ($m) { [string]$m.originalPath } else { '' }
+                origin       = if ($m -and $m.evidence) { [string]$m.evidence.summary } else { '' }
+                originFacts  = if ($m -and $m.evidence) { @($m.evidence.facts | ForEach-Object { [string]$_ }) } else { @() }
             }
         })
         $used = if ($script:vtDay -eq $now.ToString('yyyyMMdd')) { [int]$script:vtCount } else { 0 }

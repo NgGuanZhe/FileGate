@@ -205,12 +205,17 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
             <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#666" TextWrapping="Wrap" MaxWidth="180"
               Text="Ctrl/Shift-click to pick several."/>
           </StackPanel>
+          <Border DockPanel.Dock="Bottom" Margin="0,8,0,0" Padding="8" Background="#F5F5F5" BorderBrush="#DDD" BorderThickness="1">
+            <TextBlock x:Name="QuarFacts" TextWrapping="Wrap" Foreground="#333"
+              Text="Select a file to see its origin check: who signed it, which program created it, and where it was."/>
+          </Border>
           <DataGrid x:Name="GridQuar" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
                     SelectionMode="Extended" GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
             <DataGrid.Columns>
               <DataGridTextColumn Header="Quarantined" Binding="{Binding Time}"   Width="140"/>
               <DataGridTextColumn Header="File"        Binding="{Binding Name}"   Width="200"/>
               <DataGridTextColumn Header="Why"         Binding="{Binding Reason}" Width="*"/>
+              <DataGridTextColumn Header="Origin check" Binding="{Binding Origin}" Width="260"/>
               <DataGridTextColumn Header="Came from"   Binding="{Binding From}"   Width="220"/>
             </DataGrid.Columns>
           </DataGrid>
@@ -285,7 +290,9 @@ function Update-View {
     $act = Read-Activity
     $quar = @(if ($st -and $st.quarantine) { $st.quarantine | ForEach-Object {
         [pscustomobject]@{ Id = [string]$_.id; Time = Get-LocalTime $_.time; Name = [string]$_.name; Reason = [string]$_.reason
-                           From = $(if ($_.originalPath) { Split-Path ([string]$_.originalPath) -Parent } else { '' }) } } })
+                           From = $(if ($_.originalPath) { Split-Path ([string]$_.originalPath) -Parent } else { '' })
+                           Origin = $(if ($_.origin) { [string]$_.origin } else { 'Not checked yet' })
+                           Facts = @($_.originFacts | ForEach-Object { [string]$_ }) } } })
     $today = (Get-Date).ToString('yyyy-MM-dd')
     $todayRows = @($act | Where-Object { $_.Time -like "$today*" -and $_.Verdict -notin 'restored', 'deleted' })   # your actions aren't checks
 
@@ -309,7 +316,13 @@ $ui.BtnRefresh.Add_Click({ $null = Update-View })
 $ui.ChkRoutine.Add_Click({ Show-Activity $script:LastAct })
 $ui.BtnLogs.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$LogDir`"" })
 $ui.BtnRestored.Add_Click({ if (Test-Path -LiteralPath $RestoreDir) { Start-Process explorer.exe -ArgumentList "`"$RestoreDir`"" } })
-$ui.GridQuar.Add_SelectionChanged({ $n = $ui.GridQuar.SelectedItems.Count; $ui.BtnRestore.IsEnabled = ($n -gt 0); $ui.BtnDelete.IsEnabled = ($n -gt 0) })
+$ui.GridQuar.Add_SelectionChanged({
+    $n = $ui.GridQuar.SelectedItems.Count; $ui.BtnRestore.IsEnabled = ($n -gt 0); $ui.BtnDelete.IsEnabled = ($n -gt 0)
+    $it = $ui.GridQuar.SelectedItem
+    $ui.QuarFacts.Text = if (-not $it) { 'Select a file to see its origin check.' }
+        elseif (@($it.Facts).Count) { "$($it.Name): $($it.Origin)`n  - " + (@($it.Facts) -join "`n  - ") + "`nThis describes where the file came from. It is not proof the file is safe." }
+        else { "$($it.Name): not checked yet - the watcher checks it within a minute." }
+})
 $ui.BtnSelAll.Add_Click({ $ui.GridQuar.SelectAll(); $ui.GridQuar.Focus() | Out-Null })
 
 function Get-SelectedQuar {
@@ -370,7 +383,8 @@ $r = Update-View
 if ($NoShow) {
     $hidden = @($ui.GridAct.ItemsSource).Count
     $ui.ChkRoutine.IsChecked = $true; Show-Activity $script:LastAct
-    "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count) today=$($ui.StToday.Text)"; return
+    "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count) today=$($ui.StToday.Text)"
+    if (@($ui.GridQuar.ItemsSource).Count) { $ui.GridQuar.SelectedIndex = 0; "facts=$($ui.QuarFacts.Text)" }; return
 }
 $timer.Start()
 $null = $win.ShowDialog()
