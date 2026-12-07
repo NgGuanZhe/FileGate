@@ -575,6 +575,9 @@ function Get-VtScope([string]$path, [bool]$isPe) {
         }
         return 'vt'
     }
+    # a shortcut made on this PC (Recent items, Start menu, Desktop) is unique to it: VT never knows
+    # the hash, so a lookup only burns quota and queues real checks behind it. Downloaded .lnk = MOTW above.
+    if ($ext -eq '.lnk') { return 'yara-only (local shortcut)' }
     foreach ($s in $Config.vt_script_skip_paths) { if ($l.Contains($s)) { return "yara-only (script in $s)" } }
     return 'vt'
 }
@@ -957,12 +960,15 @@ try {
         if ($raw.deferred)   { foreach ($e in @($raw.deferred))   { $script:Deferred   += (ConvertTo-Hashtable $e) } }
     }
 } catch {
-    # corrupt state: keep the evidence, resume from the OLDEST surviving event (over-check, never under-check)
+    # corrupt (or, on first start, missing) state: keep any evidence, resume from the OLDEST surviving event
+    # (over-check, never under-check)
+    $firstRun = -not (Test-Path -LiteralPath $StatePath)
     try { Move-Item -LiteralPath $StatePath -Destination ($StatePath + '.bad') -Force } catch { }
     $oldest = 0
     try { $oldest = [int](Get-WinEvent -LogName $EventLog -Oldest -MaxEvents 1 -ErrorAction Stop).RecordId } catch { }
     $script:State = @{ bookmark = [long][Math]::Max(0, $oldest - 1); cache = @{} }
-    Write-Log 'warn' "state.json corrupt - moved to state.json.bad, resuming from oldest event $oldest"
+    if ($firstRun) { Write-Log 'info' "first start - checking from the oldest Sysmon event ($oldest)" }
+    else { Write-Log 'warn' "state.json corrupt - moved to state.json.bad, resuming from oldest event $oldest" }
 }
 if (-not $script:State) {
     $newest = 0
@@ -1003,6 +1009,8 @@ while ($true) {
                 $path = Get-BasePath $path                 # strip ":Zone.Identifier"
                 if ($path.ToLower().StartsWith($SelfRoot) -and -not $path.ToLower().StartsWith($SelfTestDir)) { continue }   # our own files
                 if (Test-Excluded $path) { continue }                     # your exclude_paths
+                # deleted files: can't run from the bin; restoring one re-creates it (and re-checks it) at its old path
+                if ($path.ToLower().Contains('\$recycle.bin\')) { continue }
                 $isPe = ($ev.Id -eq 29)                    # Sysmon saw a PE header: gate regardless of extension
                 $ext = [IO.Path]::GetExtension((Get-FinalName $path)).ToLower()
                 if (-not $isPe -and @($Config.gated_extensions) -notcontains $ext) { continue }
