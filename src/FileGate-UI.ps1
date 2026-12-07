@@ -13,7 +13,12 @@ $RestoreDir = Join-Path $Root 'Restored'
 
 function Read-Status {
     $p = Join-Path $LogDir 'status.json'
-    try { if (Test-Path -LiteralPath $p) { return Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } } catch { }
+    # one retry: a read can land mid-write (the watcher's replace, Restore's rewrite) and must not
+    # flash "looks stuck" in the tray for a tick
+    foreach ($attempt in 1, 2) {
+        try { if (Test-Path -LiteralPath $p) { $s = Get-Content -LiteralPath $p -Raw; if ($s) { return $s | ConvertFrom-Json } } } catch { }
+        if ($attempt -eq 1) { Start-Sleep -Milliseconds 50 }
+    }
     return $null
 }
 
@@ -244,23 +249,31 @@ function Show-Activity($act) {
 }
 
 function Read-Activity {
+    # routine rows (clean/cached/vanished) are most of the log: they get their own cap, so a busy day
+    # can't push a quarantine out of view
     $rows = New-Object System.Collections.ArrayList
+    $nReal = 0; $nRoutine = 0; $cap = 200
     $files = @(Get-ChildItem -LiteralPath $LogDir -Filter 'filegate-*.jsonl' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 2)
     foreach ($f in $files) {
-        $lines = @(Get-Content -LiteralPath $f.FullName -Tail 400 -ErrorAction SilentlyContinue)
+        $lines = @(Get-Content -LiteralPath $f.FullName -Tail 3000 -ErrorAction SilentlyContinue)
         [array]::Reverse($lines)
         foreach ($l in $lines) {
+            # routine quota full: skip those lines before the (slow) JSON parse
+            if ($nRoutine -ge $cap -and $l -match '"verdict":"(clean|cached|vanished)"') { continue }
             try { $e = $l | ConvertFrom-Json } catch { continue }
             $verdict = [string]$e.verdict
             $msg = [string]$e.msg
             # only per-file decisions; plain housekeeping lines stay in the raw log
             if (-not $verdict -and $msg -notmatch '^(QUARANTINE|vt |yara |locked|giving up|file keeps)') { continue }
+            $routine = $verdict -in $RoutineVerdicts
+            if ($routine) { if ($nRoutine -ge $cap) { continue }; $nRoutine++ } else { if ($nReal -ge $cap) { continue }; $nReal++ }
             $file = ''
-            if ($msg -match '([A-Za-z]:\\[^\r\n]+?)(\s*\(.*\))?$') { $file = Split-Path $Matches[1] -Leaf }
+            if ($e.path) { $file = Split-Path ([string]$e.path) -Leaf }
+            elseif ($msg -match '([A-Za-z]:\\[^\r\n]+?)(\s*\(.*\))?$') { $file = Split-Path $Matches[1] -Leaf }
             $result = if ($verdict -and $Friendly.ContainsKey($verdict)) { $Friendly[$verdict] } elseif ($verdict) { $verdict } else { [string]$e.level }
             [void]$rows.Add([pscustomobject]@{ Time = Get-LocalTime $e.ts; Result = $result; File = $file; Details = $(if ($e.reason) { [string]$e.reason } else { $msg })
-                                               Routine = ($verdict -in $RoutineVerdicts) })
-            if ($rows.Count -ge 300) { return ,$rows.ToArray() }
+                                               Routine = $routine; Verdict = $verdict })
+            if ($nReal -ge $cap -and $nRoutine -ge $cap) { return ,$rows.ToArray() }
         }
     }
     return ,$rows.ToArray()
@@ -274,7 +287,7 @@ function Update-View {
         [pscustomobject]@{ Id = [string]$_.id; Time = Get-LocalTime $_.time; Name = [string]$_.name; Reason = [string]$_.reason
                            From = $(if ($_.originalPath) { Split-Path ([string]$_.originalPath) -Parent } else { '' }) } } })
     $today = (Get-Date).ToString('yyyy-MM-dd')
-    $todayRows = @($act | Where-Object { $_.Time -like "$today*" })
+    $todayRows = @($act | Where-Object { $_.Time -like "$today*" -and $_.Verdict -notin 'restored', 'deleted' })   # your actions aren't checks
 
     $h = Get-Health $st $running
     $ui.Banner.Background = $h.color; $ui.BannerTitle.Text = $h.title; $ui.BannerSub.Text = $h.sub
@@ -357,7 +370,7 @@ $r = Update-View
 if ($NoShow) {
     $hidden = @($ui.GridAct.ItemsSource).Count
     $ui.ChkRoutine.IsChecked = $true; Show-Activity $script:LastAct
-    "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count)"; return
+    "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count) today=$($ui.StToday.Text)"; return
 }
 $timer.Start()
 $null = $win.ShowDialog()

@@ -985,8 +985,10 @@ try {
 # state init
 $script:State = $null
 $script:vtDay = ''; $script:vtCount = 0
+# first start (no state.json): falls through to 'newest' below - Sysmon history from before FileGate
+# (pre-installed Sysmon: up to 64 MB) was never FileGate's to check, and would stall the self-test
 try {
-    $raw = Get-Content $StatePath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $raw = if (Test-Path -LiteralPath $StatePath) { Get-Content $StatePath -Raw -ErrorAction Stop | ConvertFrom-Json }
     if ($raw -and $null -ne $raw.bookmark) {
         $script:State = @{ bookmark = [long]$raw.bookmark; cache = @{} }
         $script:vtDay = [string]$raw.vt.day
@@ -998,15 +1000,12 @@ try {
         if ($raw.deferred)   { foreach ($e in @($raw.deferred))   { $script:Deferred   += (ConvertTo-Hashtable $e) } }
     }
 } catch {
-    # corrupt (or, on first start, missing) state: keep any evidence, resume from the OLDEST surviving event
-    # (over-check, never under-check)
-    $firstRun = -not (Test-Path -LiteralPath $StatePath)
+    # corrupt state: keep the evidence, resume from the OLDEST surviving event (over-check, never under-check)
     try { Move-Item -LiteralPath $StatePath -Destination ($StatePath + '.bad') -Force } catch { }
     $oldest = 0
     try { $oldest = [int](Get-WinEvent -LogName $EventLog -Oldest -MaxEvents 1 -ErrorAction Stop).RecordId } catch { }
     $script:State = @{ bookmark = [long][Math]::Max(0, $oldest - 1); cache = @{} }
-    if ($firstRun) { Write-Log 'info' "first start - checking from the oldest Sysmon event ($oldest)" }
-    else { Write-Log 'warn' "state.json corrupt - moved to state.json.bad, resuming from oldest event $oldest" }
+    Write-Log 'warn' "state.json corrupt - moved to state.json.bad, resuming from oldest event $oldest"
 }
 if (-not $script:State) {
     $newest = 0

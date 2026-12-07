@@ -41,7 +41,10 @@ function Remove-FromStatus([string]$quarName) {
         $st = Get-Content -LiteralPath $stPath -Raw | ConvertFrom-Json
         $rid = Get-QuarId $quarName
         $st.quarantine = @($st.quarantine | Where-Object { $_.id -ne $rid })
-        $st | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stPath -Encoding UTF8
+        # temp file + replace (own temp name - the watcher uses status.json.tmp): the app never reads half a file
+        $tmp = $stPath + '.restore.tmp'
+        $st | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
+        [IO.File]::Replace($tmp, $stPath, $null)   # one-step swap: readers see the old file or the new one, never none
     } catch { }
 }
 
