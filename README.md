@@ -143,7 +143,7 @@ Open **FileGate** from the Start menu:
 - **Status** — green *You are protected* only when the watcher is alive and reporting, Defender
   real-time protection is confirmed on, Sysmon is running and YARA rules are loaded; orange names
   whichever is missing (or *looks stuck*); red *not running*.
-- **Activity** — every file checked and the result (Clean, Quarantined, Logged, Unknown to VirusTotal...).
+- **Activity** — every file checked and the result (Clean, Quarantined, Logged, Unknown to VirusTotal...). Click an entry to see everything logged about it — full path, the program that created it, why, YARA/VT details, SHA-256 (selectable to copy) — and **Look up on VirusTotal** to open its VT page in your browser (only the hash is sent).
 - **Quarantine** — what was caught and why. Select one or several (Ctrl/Shift-click, or **Select all**) → **Restore selected...** or **Delete selected permanently...** — one admin prompt for the lot. Deleted files are gone for good; their malware verdict stays remembered, so a fresh copy is still quarantined.
   **Origin check** (column + details under the list): who signed the file, which program created it and who signed *that*, whether both name the same publisher (exact organisation + country from the certificates — no lists, no web lookups, no fuzzy matching), whether it was downloaded, and where it was. "Matches a normal *X* update" only when every one of those checks holds; anything it can't check it says so. It describes where a file came from, not that it's safe — a vendor's own hijacked updater (3CX, 2023) would pass it.
 

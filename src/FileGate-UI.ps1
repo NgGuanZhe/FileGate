@@ -184,8 +184,17 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
             <CheckBox x:Name="ChkRoutine" Content="Show routine checks (clean, already checked, removed before check)" VerticalAlignment="Center"/>
             <TextBlock x:Name="ActCount" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#666"/>
           </StackPanel>
+          <Border DockPanel.Dock="Bottom" Margin="0,8,0,0" Padding="8" Background="#F5F5F5" BorderBrush="#DDD" BorderThickness="1">
+            <DockPanel>
+              <Button x:Name="BtnActVt" DockPanel.Dock="Right" VerticalAlignment="Top" Margin="8,0,0,0" Padding="10,4" IsEnabled="False"
+                      Content="Look up on VirusTotal" ToolTip="Opens this file's VirusTotal page in your browser (sends only its SHA-256 hash)"/>
+              <TextBox x:Name="ActFacts" IsReadOnly="True" TextWrapping="Wrap" BorderThickness="0" Background="Transparent" Foreground="#333"
+                       MaxHeight="150" VerticalScrollBarVisibility="Auto"
+                       Text="Click an entry to see everything FileGate logged about it."/>
+            </DockPanel>
+          </Border>
         <DataGrid x:Name="GridAct" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
-                  GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
+                  SelectionMode="Single" GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
           <DataGrid.Columns>
             <DataGridTextColumn Header="Time"    Binding="{Binding Time}"   Width="140"/>
             <DataGridTextColumn Header="Result"  Binding="{Binding Result}" Width="170"/>
@@ -251,8 +260,38 @@ $RoutineVerdicts = @('clean', 'cached', 'vanished')
 
 function Show-Activity($act) {
     $shown = @(if ($ui.ChkRoutine.IsChecked) { $act } else { $act | Where-Object { -not $_.Routine } })
+    $keep = if ($ui.GridAct.SelectedItem) { $ui.GridAct.SelectedItem.Key } else { $null }
     $ui.GridAct.ItemsSource = $shown
+    if ($keep) { foreach ($r in $shown) { if ($r.Key -eq $keep) { $ui.GridAct.SelectedItem = $r; break } } }
     $ui.ActCount.Text = "Showing $($shown.Count) of $(@($act).Count) recent entries"
+}
+
+# Activity details: only what the log line says. Known fields get plain labels; any other field is
+# still shown as-is, so nothing logged is hidden.
+$ActLabels = [ordered]@{
+    path = 'File'; image = 'Created by'; reason = 'Why'; yara = 'YARA rules matched'; vt = 'VirusTotal engines flagging it (malicious)'
+    classes = 'VirusTotal threat types'; signer = 'Signed by'; cachedVerdict = 'Earlier verdict reused'; sha256 = 'SHA-256'
+    createdUtc = 'File created'; secondsToVerdict = 'Decided after (seconds)'; quarantinedPath = 'Quarantined to'; aclLocked = 'Locked to admins'
+    restoredTo = 'Restored to'; movedSha = 'SHA-256 of the file actually moved'; sidecar = 'Quarantine record'
+}
+function Get-ActDetails($row) {
+    $e = $row.Raw
+    $fmt = { param($v) if ($v -is [array]) { ($v | ForEach-Object { [string]$_ }) -join ', ' } elseif ($v -is [pscustomobject]) { $v | ConvertTo-Json -Compress -Depth 4 } else { [string]$v } }
+    $out = New-Object System.Collections.ArrayList
+    [void]$out.Add("$($row.Result)  -  logged $(try { ([datetime]::Parse($e.ts, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } catch { $e.ts })")
+    [void]$out.Add("What the log says: $($e.msg)")
+    foreach ($k in $ActLabels.Keys) {
+        $v = $e.$k
+        if ($null -eq $v -or "$v" -eq '') { continue }
+        if ($k -eq 'createdUtc') { $v = try { ([datetime]::Parse($v, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } catch { $v } }
+        if ($k -eq 'aclLocked') { $v = if ($v) { 'yes' } else { 'NO' } }
+        [void]$out.Add("$($ActLabels[$k]): $(& $fmt $v)")
+    }
+    foreach ($p in $e.PSObject.Properties) {
+        if ($p.Name -in 'ts', 'level', 'msg', 'verdict', 'restore' -or $ActLabels.Contains($p.Name)) { continue }
+        [void]$out.Add("$($p.Name): $(& $fmt $p.Value)")
+    }
+    return ($out -join "`n")
 }
 
 function Read-Activity {
@@ -279,7 +318,7 @@ function Read-Activity {
             elseif ($msg -match '([A-Za-z]:\\[^\r\n]+?)(\s*\(.*\))?$') { $file = Split-Path $Matches[1] -Leaf }
             $result = if ($verdict -and $Friendly.ContainsKey($verdict)) { $Friendly[$verdict] } elseif ($verdict) { $verdict } else { [string]$e.level }
             [void]$rows.Add([pscustomobject]@{ Time = Get-LocalTime $e.ts; Result = $result; File = $file; Details = $(if ($e.reason) { [string]$e.reason } else { $msg })
-                                               Routine = $routine; Verdict = $verdict })
+                                               Routine = $routine; Verdict = $verdict; Raw = $e; Key = "$($e.ts)|$($e.path)|$msg" })
             if ($nReal -ge $cap -and $nRoutine -ge $cap) { return ,$rows.ToArray() }
         }
     }
@@ -328,6 +367,15 @@ $ui.GridQuar.Add_SelectionChanged({
         elseif (@($it.Facts).Count) { "$($it.Name): $($it.Origin)`n  - " + (@($it.Facts) -join "`n  - ") + "`nThis describes where the file came from. It is not proof the file is safe." }
         else { "$($it.Name): not checked yet - the watcher checks it within a minute." }
     if ($it -and $n -gt 1) { $ui.QuarFacts.Text = "(showing the first of $n selected files)`n" + $ui.QuarFacts.Text }
+})
+$ui.GridAct.Add_SelectionChanged({
+    $it = $ui.GridAct.SelectedItem
+    $ui.ActFacts.Text = if ($it) { Get-ActDetails $it } else { 'Click an entry to see everything FileGate logged about it.' }
+    $ui.BtnActVt.IsEnabled = [bool]($it -and [string]$it.Raw.sha256 -match '^[0-9a-fA-F]{64}$')
+})
+$ui.BtnActVt.Add_Click({
+    $sha = [string]$ui.GridAct.SelectedItem.Raw.sha256
+    if ($sha -match '^[0-9a-fA-F]{64}$') { Start-Process "https://www.virustotal.com/gui/file/$($sha.ToLower())" }   # validated hex only: never a crafted URL
 })
 $ui.BtnSelAll.Add_Click({ $ui.GridQuar.SelectAll(); $ui.GridQuar.Focus() | Out-Null })
 
@@ -389,6 +437,9 @@ $r = Update-View
 if ($NoShow) {
     $hidden = @($ui.GridAct.ItemsSource).Count
     $ui.ChkRoutine.IsChecked = $true; Show-Activity $script:LastAct
+    $ui.GridAct.SelectedIndex = 0
+    $null = Update-View   # refresh must keep the selection
+    "act=$($ui.GridAct.SelectedIndex) vtBtn=$($ui.BtnActVt.IsEnabled) actDetails=$($ui.ActFacts.Text -replace "`n", ' || ')"
     "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count) today=$($ui.StToday.Text)"
     if (@($ui.GridQuar.ItemsSource).Count) { $ui.GridQuar.SelectedIndex = 0; "facts=$($ui.QuarFacts.Text)"; $null = Update-View; "kept=$($ui.GridQuar.SelectedItems.Count) factsAfter=$($ui.QuarFacts.Text.Split("`n")[0])" }; return
 }
