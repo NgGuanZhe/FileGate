@@ -714,14 +714,16 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
                     # Allowed ONLY on a definite VT clean; unknown hash (fresh stolen-key build), no quota,
                     # offline -> quarantine as before. Cached 7 days / until a rule update, then re-checked.
                     $v = Get-VtVerdict $sha
-                    if ($v -and $v -isnot [string] -and (Get-VtAction $v) -eq 'clean') {
+                    # stricter than a plain VT 'clean': YARA already matched, so any stealer/RAT name or a
+                    # 2nd engine corroborates it. One stray generic engine is tolerated (common on installers).
+                    if ($v -and $v -isnot [string] -and [int]$v.highSignal -eq 0 -and ([int]$v.malicious + [int]$v.suspicious) -le 1) {
                         Set-CacheVerdict $sha 'signed-vt-clean' $scanRules
-                        $why = "$reason - but validly signed ($signer) and VirusTotal clean ($($v.malicious) engines)"
+                        $why = "$reason - but validly signed ($signer) and VirusTotal clean ($($v.malicious + $v.suspicious) of its engines flag it)"
                         Write-Log 'warn' "signed file matched YARA, VT clean - allowed: $path" @{ verdict = 'signed-vt-clean'; reason = $why; sha256 = $sha; yara = @($hard); vt = $v.malicious; signer = $signer; image = $image }
                         Send-Toast 'FileGate: signed file allowed' "$(Split-Path $path -Leaf) matched a YARA rule but is signed and VirusTotal-clean; see Activity"
                         return
                     }
-                    $reason += " (signed by $signer, but VirusTotal " + $(if ($v -eq 'NotFound') { 'has never seen it' } elseif ($v -and $v -isnot [string]) { "flags it: $($v.malicious) engines" } else { 'unavailable' }) + ')'
+                    $reason += " (signed by $signer, but VirusTotal " + $(if ($v -eq 'NotFound') { 'has never seen it' } elseif ($v -and $v -isnot [string]) { "flags it: $($v.malicious + $v.suspicious) engines" } else { 'unavailable' }) + ')'
                 }
                 # cached even if the move failed: the retry then contains these bytes directly
                 Set-CacheVerdict $sha 'yara-quarantined'
