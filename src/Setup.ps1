@@ -31,9 +31,21 @@ if (-not $isAdmin) { Write-Host 'Run this from an ELEVATED PowerShell (right-cli
 
 function Assert-MicrosoftSigned([string]$exe) {
     $sig = Get-AuthenticodeSignature $exe
-    # exact subject, not substring "Microsoft"
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -ne 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US') {
-        throw "Signature check FAILED for $exe (status: $($sig.Status), subject: $($sig.SignerCertificate.Subject))"
+    # exact subjects, not substring "Microsoft". Microsoft signs Sysinternals tools as "Microsoft
+    # Corporation"; newer Sysmon releases come as "Microsoft Windows Publisher" (Windows signing).
+    $okSubjects = @('CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US',
+                    'CN=Microsoft Windows Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US')
+    $root = $null
+    if ($sig.Status -eq 'Valid') {
+        # and the chain must end at Microsoft's own root CA (Status Valid already proved the chain)
+        $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+        $chain.ChainPolicy.RevocationMode = 'NoCheck'
+        [void]$chain.Build($sig.SignerCertificate)
+        $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Subject
+    }
+    if ($sig.Status -ne 'Valid' -or $okSubjects -notcontains $sig.SignerCertificate.Subject -or
+        $root -notmatch '^CN=Microsoft Root Certificate Authority 20(10|11), O=Microsoft Corporation,') {
+        throw "Signature check FAILED for $exe (status: $($sig.Status), subject: $($sig.SignerCertificate.Subject), root: $root)"
     }
 }
 
