@@ -44,8 +44,13 @@ $RestoreDir = Join-Path $Root 'Restored'
         </StackPanel>
       </TabItem>
       <TabItem Header="  Activity  ">
+        <DockPanel Margin="6">
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+            <CheckBox x:Name="ChkRoutine" Content="Show routine checks (clean, already checked, removed before check)" VerticalAlignment="Center"/>
+            <TextBlock x:Name="ActCount" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#666"/>
+          </StackPanel>
         <DataGrid x:Name="GridAct" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
-                  GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7" Margin="6">
+                  GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
           <DataGrid.Columns>
             <DataGridTextColumn Header="Time"    Binding="{Binding Time}"   Width="140"/>
             <DataGridTextColumn Header="Result"  Binding="{Binding Result}" Width="170"/>
@@ -53,6 +58,7 @@ $RestoreDir = Join-Path $Root 'Restored'
             <DataGridTextColumn Header="Details" Binding="{Binding Details}" Width="*"/>
           </DataGrid.Columns>
         </DataGrid>
+        </DockPanel>
       </TabItem>
       <TabItem x:Name="TabQuar" Header="  Quarantine  ">
         <DockPanel Margin="6">
@@ -101,6 +107,15 @@ function Read-Status {
     return $null
 }
 
+# everyday outcomes, hidden from Activity unless asked for (the log file keeps everything)
+$RoutineVerdicts = @('clean', 'cached', 'vanished')
+
+function Show-Activity($act) {
+    $shown = @(if ($ui.ChkRoutine.IsChecked) { $act } else { $act | Where-Object { -not $_.Routine } })
+    $ui.GridAct.ItemsSource = $shown
+    $ui.ActCount.Text = "Showing $($shown.Count) of $(@($act).Count) recent entries"
+}
+
 function Read-Activity {
     $rows = New-Object System.Collections.ArrayList
     $files = @(Get-ChildItem -LiteralPath $LogDir -Filter 'filegate-*.jsonl' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 2)
@@ -116,7 +131,8 @@ function Read-Activity {
             $file = ''
             if ($msg -match '([A-Za-z]:\\[^\r\n]+?)(\s*\(.*\))?$') { $file = Split-Path $Matches[1] -Leaf }
             $result = if ($verdict -and $Friendly.ContainsKey($verdict)) { $Friendly[$verdict] } elseif ($verdict) { $verdict } else { [string]$e.level }
-            [void]$rows.Add([pscustomobject]@{ Time = Get-LocalTime $e.ts; Result = $result; File = $file; Details = $(if ($e.reason) { [string]$e.reason } else { $msg }) })
+            [void]$rows.Add([pscustomobject]@{ Time = Get-LocalTime $e.ts; Result = $result; File = $file; Details = $(if ($e.reason) { [string]$e.reason } else { $msg })
+                                               Routine = ($verdict -in $RoutineVerdicts) })
             if ($rows.Count -ge 300) { return ,$rows.ToArray() }
         }
     }
@@ -177,13 +193,15 @@ function Update-View {
     $ui.StWaiting.Text  = 'Files waiting for a verdict:  ' + $(if ($st) { $st.waiting } else { 'unknown' })
     $ui.StToday.Text    = "Checked today:  $($todayRows.Count)   (quarantined: $(@($todayRows | Where-Object { $_.Result -like 'Quarantined*' }).Count))"
     $ui.TabQuar.Header  = "  Quarantine ($($quar.Count))  "
-    $ui.GridAct.ItemsSource  = $act
+    $script:LastAct = $act
+    Show-Activity $act
     $ui.GridQuar.ItemsSource = $quar
     $ui.Footer.Text = "Updated $(Get-Date -Format 'HH:mm:ss')"
     return @{ running = $running; activity = $act.Count; quarantine = $quar.Count }
 }
 
 $ui.BtnRefresh.Add_Click({ $null = Update-View })
+$ui.ChkRoutine.Add_Click({ Show-Activity $script:LastAct })
 $ui.BtnLogs.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$LogDir`"" })
 $ui.BtnRestored.Add_Click({ if (Test-Path -LiteralPath $RestoreDir) { Start-Process explorer.exe -ArgumentList "`"$RestoreDir`"" } })
 $ui.GridQuar.Add_SelectionChanged({ $ui.BtnRestore.IsEnabled = ($null -ne $ui.GridQuar.SelectedItem) })
@@ -215,6 +233,10 @@ $timer.Interval = [TimeSpan]::FromSeconds(15)
 $timer.Add_Tick({ $null = Update-View })
 
 $r = Update-View
-if ($NoShow) { "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text)"; return }
+if ($NoShow) {
+    $hidden = @($ui.GridAct.ItemsSource).Count
+    $ui.ChkRoutine.IsChecked = $true; Show-Activity $script:LastAct
+    "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count)"; return
+}
 $timer.Start()
 $null = $win.ShowDialog()
