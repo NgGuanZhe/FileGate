@@ -354,6 +354,18 @@ if (-not $UpdateRules) {
     $sh.Description = 'Turn FileGate off (stays off) or back on'
     $sh.WorkingDirectory = $env:SystemRoot
     $sh.Save()
+    # tray icon at every sign-in (all users' Startup folder; runs unelevated as whoever signs in)
+    $trayLnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\FileGate Tray.lnk"
+    $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($trayLnk)
+    $sh.TargetPath = $ps
+    $sh.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`" -Tray"
+    $sh.IconLocation = "$env:SystemRoot\System32\shell32.dll,47"
+    $sh.Description = 'FileGate status icon (notification area)'
+    $sh.WorkingDirectory = $env:SystemRoot
+    $sh.Save()
+    # show it now too - via Explorer, so it runs as you UNELEVATED (Setup itself is elevated);
+    # a tray icon that is already running just exits (one per session)
+    Start-Process "$env:SystemRoot\explorer.exe" -ArgumentList "`"$trayLnk`""
     # Settings -> Apps entry with a normal Uninstall button
     $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate'
     New-Item -Path $arp -Force | Out-Null

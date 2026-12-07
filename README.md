@@ -145,6 +145,11 @@ Open **FileGate** from the Start menu:
 
 The app only reads; closing it doesn't stop protection (the watcher runs in the background).
 
+A **coloured dot** in the notification area (the ^ hidden-icons flyout by the clock) shows the same
+status at a glance — green / orange / red — with a pop-up if protection drops. Double-click opens
+the app; right-click → open, turn on/off, or hide it until next sign-in. Drag it onto the taskbar to
+keep it always visible.
+
 | Question | Answer |
 |---|---|
 | How do I check a file manually? | You don't need to — new files are checked automatically. For old files, [vt-cli](https://github.com/VirusTotal/vt-cli) or the VT website; for whole-machine sweeps, Malwarebytes Free's on-demand scan. |

@@ -36,6 +36,10 @@ if (Test-Path -LiteralPath (Join-Path $Root '.defender-exclusion-by-filegate')) 
 }
 Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate.lnk" -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate On-Off.lnk" -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\FileGate Tray.lnk" -Force -ErrorAction SilentlyContinue
+# close any running tray icons (they'd show red forever otherwise)
+Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*FileGate-UI.ps1*-Tray*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate' -Recurse -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2   # let the stopped watcher release its files
 Set-Location $env:SystemRoot   # never sit inside the folder being deleted

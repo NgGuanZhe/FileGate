@@ -5,13 +5,113 @@
 # Opened from the Start menu shortcut Setup creates.
 
 #Requires -Version 5.1
-param([switch]$NoShow)   # -NoShow: build + fill the window without displaying it (tests)
-
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+param([switch]$NoShow, [switch]$Tray)   # -NoShow: build + fill without displaying (tests); -Tray: notification-area icon
 
 $Root       = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogDir     = Join-Path $Root 'Logs'
 $RestoreDir = Join-Path $Root 'Restored'
+
+function Read-Status {
+    $p = Join-Path $LogDir 'status.json'
+    try { if (Test-Path -LiteralPath $p) { return Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } } catch { }
+    return $null
+}
+
+function Test-Fresh($st) {
+    # status.json is rewritten every 30 s; long VT queues can delay it, so allow 10 min
+    if (-not $st -or -not $st.heartbeat) { return $false }
+    try { return ((Get-Date).ToUniversalTime() - [datetime]::Parse($st.heartbeat, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes -lt 10 } catch { return $false }
+}
+
+function Test-WatcherRunning($st) {
+    # The watcher holds watcher.lock open with no sharing: a sharing violation means it is alive right
+    # now; an open that succeeds means nobody holds it. (Unelevated Get-ScheduledTask can't see the task.)
+    $lock = Join-Path $Root 'watcher.lock'
+    if (Test-Path -LiteralPath $lock) {
+        try { ([IO.File]::Open($lock, 'Open', 'Read', 'ReadWrite')).Dispose(); return $false }
+        catch { if ($_.Exception.InnerException.HResult -eq -2147024864 -or $_.Exception.HResult -eq -2147024864) { return $true } }
+    }
+    # fallback: heartbeat (status.json is rewritten every 30 s; long VT queues can delay it)
+    if ($st -and $st.heartbeat) {
+        try { return ((Get-Date).ToUniversalTime() - [datetime]::Parse($st.heartbeat, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes -lt 10 } catch { }
+    }
+    return $false
+}
+
+function Get-Health($st, [bool]$running) {
+    # one place decides green/orange/red, for the window banner and the tray icon alike
+    if (-not $running) {
+        return @{ level = 'off'; color = '#C62828'; title = 'FileGate is not running'
+                  sub = 'New files are not being checked. If you turned it off, use "FileGate On-Off" in the Start menu. Otherwise sign out and back in, or re-run Setup.' }
+    }
+    if (-not (Test-Fresh $st)) {
+        return @{ level = 'warn'; color = '#EF6C00'; title = 'FileGate looks stuck'
+                  sub = 'The watcher is running but has not reported for over 10 minutes. Sign out and back in; check the logs folder.' }
+    }
+    if ($st.defenderRtp -ne $true) {
+        return @{ level = 'warn'; color = '#EF6C00'; title = 'Protected - with a warning'
+                  sub = 'Microsoft Defender real-time protection is ' + $(if ($st.defenderRtp -eq $false) { 'off' } else { 'not confirmed' }) + '. FileGate is a second gate, not a replacement.' }
+    }
+    if ($st.sysmon -eq $false -or $st.yara -eq $false) {
+        return @{ level = 'warn'; color = '#EF6C00'; title = 'Protected - with a warning'
+                  sub = $(if ($st.sysmon -eq $false) { 'Sysmon (the file sensor) is not running - new files are not being seen. Re-run Setup.' } else { 'YARA''s last scan failed - only VirusTotal is checking files. A very large file (e.g. an ISO) can time out; this clears on the next scan. If it stays, re-run Setup.' }) }
+    }
+    return @{ level = 'ok'; color = '#2E7D32'; title = 'You are protected'; sub = 'FileGate is watching new files across the whole computer.' }
+}
+
+
+# ---------------------------------------------------------------- tray icon mode (-Tray)
+# A coloured dot in the notification area (green/orange/red, same rules as the window banner).
+# Started at sign-in from the Startup folder; unelevated; one per user session.
+if ($Tray) {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $created = $false
+    $mutex = New-Object Threading.Mutex($true, 'Local\FileGate-Tray', [ref]$created)
+    if (-not $created -and -not $NoShow) { return }   # already showing
+    function New-DotIcon([string]$hex) {
+        $b = New-Object Drawing.Bitmap 16, 16
+        $g = [Drawing.Graphics]::FromImage($b); $g.SmoothingMode = 'AntiAlias'
+        $g.FillEllipse((New-Object Drawing.SolidBrush ([Drawing.ColorTranslator]::FromHtml($hex))), 1, 1, 14, 14)
+        $g.Dispose()
+        return [Drawing.Icon]::FromHandle($b.GetHicon())
+    }
+    $icons = @{ ok = New-DotIcon '#2E7D32'; warn = New-DotIcon '#EF6C00'; off = New-DotIcon '#C62828' }
+    $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $ni = New-Object Windows.Forms.NotifyIcon
+    $openApp = { Start-Process $ps -WorkingDirectory $env:SystemRoot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', "`"$(Join-Path $Root 'FileGate-UI.ps1')`"") }
+    $menu = New-Object Windows.Forms.ContextMenuStrip
+    [void]$menu.Items.Add('Open FileGate', $null, $openApp)
+    [void]$menu.Items.Add('Turn FileGate on / off...', $null, { Start-Process $ps -WorkingDirectory $env:SystemRoot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Root 'Toggle.ps1')`"") })
+    [void]$menu.Items.Add('Hide this icon (until next sign-in)', $null, { $ni.Visible = $false; [Windows.Forms.Application]::Exit() })
+    $ni.ContextMenuStrip = $menu
+    $ni.Add_DoubleClick($openApp)
+    $script:trayLevel = $null
+    $refresh = {
+        $st = Read-Status
+        $h = Get-Health $st (Test-WatcherRunning $st)
+        $ni.Icon = $icons[$h.level]
+        $tip = "FileGate: $($h.title)"
+        $ni.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))   # NotifyIcon tooltips max 63 chars
+        # pop-up when protection drops (not on the first check, not when it recovers)
+        if ($script:trayLevel -and $h.level -ne 'ok' -and $h.level -ne $script:trayLevel) {
+            $ni.ShowBalloonTip(8000, 'FileGate', $h.title, $(if ($h.level -eq 'off') { 'Error' } else { 'Warning' }))
+        }
+        $script:trayLevel = $h.level
+    }
+    & $refresh
+    if ($NoShow) { "tray=$script:trayLevel tip=$($ni.Text)"; $ni.Dispose(); return }
+    $ni.Visible = $true
+    $tm = New-Object Windows.Forms.Timer
+    $tm.Interval = 30000
+    $tm.Add_Tick($refresh)
+    $tm.Start()
+    [Windows.Forms.Application]::Run()
+    $ni.Visible = $false; $ni.Dispose()
+    $mutex.ReleaseMutex(); $mutex.Dispose()   # held for the icon's whole life = one icon per session
+    return
+}
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -101,12 +201,6 @@ function Get-LocalTime([string]$iso) {
     try { return ([datetime]::Parse($iso, $null, 'RoundtripKind')).ToLocalTime().ToString('yyyy-MM-dd HH:mm') } catch { return $iso }
 }
 
-function Read-Status {
-    $p = Join-Path $LogDir 'status.json'
-    try { if (Test-Path -LiteralPath $p) { return Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } } catch { }
-    return $null
-}
-
 # everyday outcomes, hidden from Activity unless asked for (the log file keeps everything)
 $RoutineVerdicts = @('clean', 'cached', 'vanished')
 
@@ -139,27 +233,6 @@ function Read-Activity {
     return ,$rows.ToArray()
 }
 
-function Test-Fresh($st) {
-    # status.json is rewritten every 30 s; long VT queues can delay it, so allow 10 min
-    if (-not $st -or -not $st.heartbeat) { return $false }
-    try { return ((Get-Date).ToUniversalTime() - [datetime]::Parse($st.heartbeat, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes -lt 10 } catch { return $false }
-}
-
-function Test-WatcherRunning($st) {
-    # The watcher holds watcher.lock open with no sharing: a sharing violation means it is alive right
-    # now; an open that succeeds means nobody holds it. (Unelevated Get-ScheduledTask can't see the task.)
-    $lock = Join-Path $Root 'watcher.lock'
-    if (Test-Path -LiteralPath $lock) {
-        try { ([IO.File]::Open($lock, 'Open', 'Read', 'ReadWrite')).Dispose(); return $false }
-        catch { if ($_.Exception.InnerException.HResult -eq -2147024864 -or $_.Exception.HResult -eq -2147024864) { return $true } }
-    }
-    # fallback: heartbeat (status.json is rewritten every 30 s; long VT queues can delay it)
-    if ($st -and $st.heartbeat) {
-        try { return ((Get-Date).ToUniversalTime() - [datetime]::Parse($st.heartbeat, $null, 'RoundtripKind').ToUniversalTime()).TotalMinutes -lt 10 } catch { }
-    }
-    return $false
-}
-
 function Update-View {
     $st = Read-Status
     $running = Test-WatcherRunning $st
@@ -170,22 +243,8 @@ function Update-View {
     $today = (Get-Date).ToString('yyyy-MM-dd')
     $todayRows = @($act | Where-Object { $_.Time -like "$today*" })
 
-    if (-not $running) {
-        $ui.Banner.Background = '#C62828'; $ui.BannerTitle.Text = 'FileGate is not running'
-        $ui.BannerSub.Text = 'New files are not being checked. If you turned it off, use "FileGate On-Off" in the Start menu. Otherwise sign out and back in, or re-run Setup.'
-    } elseif (-not (Test-Fresh $st)) {
-        $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'FileGate looks stuck'
-        $ui.BannerSub.Text = 'The watcher is running but has not reported for over 10 minutes. Sign out and back in; check the logs folder.'
-    } elseif ($st.defenderRtp -ne $true) {
-        $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'Protected - with a warning'
-        $ui.BannerSub.Text = 'Microsoft Defender real-time protection is ' + $(if ($st.defenderRtp -eq $false) { 'off' } else { 'not confirmed' }) + '. FileGate is a second gate, not a replacement.'
-    } elseif ($st.sysmon -eq $false -or $st.yara -eq $false) {
-        $ui.Banner.Background = '#EF6C00'; $ui.BannerTitle.Text = 'Protected - with a warning'
-        $ui.BannerSub.Text = $(if ($st.sysmon -eq $false) { 'Sysmon (the file sensor) is not running - new files are not being seen. Re-run Setup.' } else { 'YARA''s last scan failed - only VirusTotal is checking files. A very large file (e.g. an ISO) can time out; this clears on the next scan. If it stays, re-run Setup.' })
-    } else {
-        $ui.Banner.Background = '#2E7D32'; $ui.BannerTitle.Text = 'You are protected'
-        $ui.BannerSub.Text = 'FileGate is watching new files across the whole computer.'
-    }
+    $h = Get-Health $st $running
+    $ui.Banner.Background = $h.color; $ui.BannerTitle.Text = $h.title; $ui.BannerSub.Text = $h.sub
     $ui.StWatcher.Text  = 'Watcher:  ' + $(if ($running) { 'running' } else { 'NOT running' }) + $(if ($st) { "   (last update $(Get-LocalTime $st.heartbeat), $($st.version))" } else { '' })
     $ui.StDefender.Text = $(if ($st) { "File sensor (Sysmon):  $(if ($st.sysmon) { 'running' } else { 'NOT running' })     YARA rules:  $(if ($st.yara) { 'loaded' } else { 'MISSING' })`n" } else { '' }) + 'Defender real-time protection:  ' + $(if (-not $st -or $null -eq $st.defenderRtp) { 'unknown' } elseif ($st.defenderRtp) { 'on' } else { 'OFF' })
     $ui.StVt.Text       = 'VirusTotal:  ' + $(if (-not $st) { 'unknown' } elseif (-not $st.vtKey) { 'no API key (YARA-only mode)' } else { "$($st.vtUsedToday) of $($st.vtCap) lookups used today" })
