@@ -402,10 +402,15 @@ if (-not $UpdateRules) {
     $fs = [IO.File]::Open($testPath, 'CreateNew', 'Write', 'None')
     try { $b = [Text.Encoding]::ASCII.GetBytes(('FILEGATE_QUARANTINE_' + 'TEST') + " $stamp"); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
     Write-Host ''
-    Write-Host "Self-test: created $testPath - waiting for FileGate to quarantine it (up to 90 s)..." -ForegroundColor Cyan
+    Write-Host "Self-test: created $testPath - waiting for FileGate to quarantine it (90 s; longer while it catches up on older files)..." -ForegroundColor Cyan
     $passed = $false
-    for ($i = 0; $i -lt 45 -and -not $passed; $i++) {
+    # after the watcher was off, it first works through the events it missed (oldest first): keep
+    # waiting while its log is still growing, up to 10 min; give up after 90 s if it has gone quiet
+    $logSize = { (Get-ChildItem -LiteralPath (Join-Path $Root 'Logs') -Filter 'filegate-*.jsonl' -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }
+    $lastSize = & $logSize; $quietSince = 0
+    for ($i = 0; $i -lt 300 -and -not $passed -and ($i - $quietSince) -lt 45; $i++) {
         Start-Sleep -Seconds 2
+        $size = & $logSize; if ($size -ne $lastSize) { $lastSize = $size; $quietSince = $i }
         $qf = @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter "*filegate-selftest-$stamp*.quarantined" -File -Force -ErrorAction SilentlyContinue)
         # complete containment: moved, recorded (sidecar) and admin-owned
         $passed = (-not (Test-Path -LiteralPath $testPath)) -and $qf.Count -eq 1 -and
@@ -419,7 +424,7 @@ if (-not $UpdateRules) {
         Write-Host 'SELF-TEST PASSED: Sysmon saw the file, YARA flagged it, and it was quarantined, locked and recorded.' -ForegroundColor Green
         Write-Host '(It shows in the FileGate app''s Quarantine tab - restore it to try that out, or just leave it.)'
     } else {
-        Write-Host 'SELF-TEST FAILED: the test file was not quarantined within 90 s.' -ForegroundColor Red
+        Write-Host "SELF-TEST FAILED: the test file was not quarantined within $([int]($i * 2)) s." -ForegroundColor Red
         Write-Host "Check $Root\Logs\filegate-$(Get-Date -Format yyyyMMdd).jsonl and the Sysmon service, then re-run Setup." -ForegroundColor Red
         Write-Host 'Setup did NOT verify protection.' -ForegroundColor Red
         exit 1
