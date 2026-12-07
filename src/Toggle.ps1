@@ -18,16 +18,18 @@ if (-not $task) {
     Write-Host 'FileGate is not installed (no watcher task). Run Install.cmd.' -ForegroundColor Red
 } elseif ($task.State -eq 'Disabled') {
     Enable-ScheduledTask -TaskName 'FileGate' | Out-Null
-    Remove-Item -LiteralPath $offMarker -Force -ErrorAction SilentlyContinue
+    # the watcher deletes the marker itself as it starts: deleting it here first would flash "not running"
     Start-ScheduledTask -TaskName 'FileGate'
     Write-Host 'FileGate is ON again.' -ForegroundColor Green
     Write-Host 'It will now check any files created while it was off.'
 } else {
     Write-Host 'FileGate is ON. Turning it off stops all file checks until you turn it back on (also after restarts).' -ForegroundColor Yellow
     if ((Read-Host 'Turn FileGate OFF? [y/N]') -match '^[yY]$') {
+        # marker BEFORE stopping: the tray (checks every 2 s) then goes straight to "turned off",
+        # never via a "not running" alarm
+        Set-Content -LiteralPath $offMarker -Value (Get-Date -Format o) -ErrorAction SilentlyContinue
         Stop-ScheduledTask -TaskName 'FileGate' -ErrorAction SilentlyContinue
         Disable-ScheduledTask -TaskName 'FileGate' | Out-Null
-        Set-Content -LiteralPath $offMarker -Value (Get-Date -Format o) -ErrorAction SilentlyContinue
         Write-Host 'FileGate is OFF. Click "FileGate On-Off" again to turn it back on.' -ForegroundColor Yellow
     } else { Write-Host 'Nothing changed - FileGate stays on.' }
 }

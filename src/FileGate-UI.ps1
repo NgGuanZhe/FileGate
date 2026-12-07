@@ -123,7 +123,7 @@ if ($Tray) {
     if ($NoShow) { "tray=$script:trayLevel tip=$($ni.Text)"; $ni.Dispose(); return }
     $ni.Visible = $true
     $tm = New-Object Windows.Forms.Timer
-    $tm.Interval = 30000
+    $tm.Interval = 2000   # cheap (one small file + a lock probe): toggles show within ~2 s
     $tm.Add_Tick($refresh)
     $tm.Start()
     [Windows.Forms.Application]::Run()
