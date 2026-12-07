@@ -639,9 +639,9 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
     if ($created -is [datetime]) { $c = $created.ToUniversalTime() }
     elseif ($created) { try { $c = [datetime]::Parse([string]$created, [Globalization.CultureInfo]::InvariantCulture, 'AdjustToUniversal,AssumeUniversal') } catch { } }
     $script:LogCtx = @{ path = $path; created = $c }
-    # exclusions apply to queued work too (retries, deferred VT checks, state from before a config change)
-    if (Test-Excluded $path) { Write-Log 'info' "excluded (exclude_paths) - not checked: $path" @{ verdict = 'excluded' }; return }
     try {
+        # exclusions apply to queued work too (retries, deferred VT checks, state from before a config change)
+        if (Test-Excluded $path) { Write-Log 'info' "excluded (exclude_paths) - not checked: $path" @{ verdict = 'excluded' }; return }
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Log 'info' "vanished before processing (likely Defender): $path" @{ verdict = 'vanished'; image = $image }
             return
@@ -787,6 +787,10 @@ function Poll-VtAnalyses {
     foreach ($p in @($script:VtPoll)) {
         if ($now -lt [int64]$p.nextTicks) { $still += $p; continue }
         $script:LogCtx = @{ path = $p.path; created = $null }      # backoff: one query per entry per 2 min
+        if (Test-Excluded $p.path) {   # folder excluded since the upload: drop it - no request, no quarantine
+            Write-Log 'info' "excluded (exclude_paths) - pending VT analysis dropped: $($p.path)" @{ verdict = 'excluded' }
+            continue
+        }
         $p.nextTicks = $now + 120 * $TicksPerSec
         $ageSec = ($now - [int64]$p.addedTicks) / $TicksPerSec
         try {
@@ -1025,8 +1029,9 @@ while ($true) {
                 # Recycle Bin noise: deleting a file RENAMES it (no Event 11) and writes a small $I metadata
                 # record with the same extension. Skip only those records, only in the real per-volume bin -
                 # a "$Recycle.Bin" folder elsewhere, or any other file in the bin, is checked like any file.
-                if ($path -match '^[a-z]:\\\$recycle\.bin\\[^\\]+\\\$i[^\\]*$') { continue }
                 $isPe = ($ev.Id -eq 29)                    # Sysmon saw a PE header: gate regardless of extension
+                # (only a plain FileCreate is skipped: an Event 29 means real executable content, never metadata)
+                if ($ev.Id -eq 11 -and $path -match '^[a-z]:\\\$recycle\.bin\\[^\\]+\\\$i[^\\]*$') { continue }
                 $ext = [IO.Path]::GetExtension((Get-FinalName $path)).ToLower()
                 if (-not $isPe -and @($Config.gated_extensions) -notcontains $ext) { continue }
                 $img = Get-EventField $ev 'Image'
