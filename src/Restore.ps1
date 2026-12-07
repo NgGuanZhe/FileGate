@@ -2,7 +2,8 @@
 # Run from an ELEVATED PowerShell:
 #   & "$env:ProgramFiles\FileGate\Restore.ps1"                 # pick from a numbered list
 #   & "$env:ProgramFiles\FileGate\Restore.ps1" -File <path>     # or name one directly
-#   Restore.ps1 -Id <16 hex> -Yes      # used by the FileGate app's Restore button (UAC prompt = the confirmation)
+#   Restore.ps1 -Id <16 hex>[,<16 hex>...] -Yes           # the app's Restore button (UAC prompt = the confirmation)
+#   Restore.ps1 -Id <16 hex>[,...] -Delete -Yes           # the app's Delete button: PERMANENTLY deletes, no release
 #
 # Safety model: the elevated step NEVER writes outside the admin-only FileGate folder.
 # The file is unlocked into <install>\Restored\ (readable by users) and YOU copy it to
@@ -13,7 +14,7 @@
 # Sidecar paths are read as DATA; nothing is ever pasted into a shell.
 
 #Requires -Version 5.1
-param([string]$File, [string]$Id, [switch]$Yes)
+param([string]$File, [string]$Id, [switch]$Yes, [switch]$Delete)
 # Elevated: never auto-load modules from user-writable dirs. PS puts Documents\WindowsPowerShell\Modules
 # FIRST in PSModulePath, so a planted module named like ConfigDefender would run as admin.
 $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
@@ -33,10 +34,45 @@ $Root       = Split-Path -Parent $MyInvocation.MyCommand.Path
 $QuarDir    = Join-Path $Root 'Quarantine'
 $RestoreDir = Join-Path $Root 'Restored'
 
+function Remove-FromStatus([string]$quarName) {
+    # drop it from the app's status.json now (the watcher only rewrites it every 30 s)
+    $stPath = Join-Path $Root 'Logs\status.json'
+    try {
+        $st = Get-Content -LiteralPath $stPath -Raw | ConvertFrom-Json
+        $rid = Get-QuarId $quarName
+        $st.quarantine = @($st.quarantine | Where-Object { $_.id -ne $rid })
+        $st | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stPath -Encoding UTF8
+    } catch { }
+}
+
+function Add-Activity($entry) {
+    # same daily JSONL the watcher writes; shown in the app's Activity tab
+    try {
+        $line = [ordered]@{ ts = (Get-Date).ToUniversalTime().ToString('o'); level = 'info' }
+        foreach ($k in $entry.Keys) { $line[$k] = $entry[$k] }
+        $line | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $Root ('Logs\filegate-{0:yyyyMMdd}.jsonl' -f (Get-Date))) -Encoding UTF8
+    } catch { Write-Host 'WARN: could not write the activity log entry.' -ForegroundColor Yellow }
+}
+
+# several ids (the app's multi-select): each is handled by its own run of this script, already
+# elevated - one UAC prompt for all. Every id is validated before anything happens.
+$ids = @(if ($Id) { $Id -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } })
+foreach ($i in $ids) { if ($i -notmatch '^[0-9a-f]{16}$') { Write-Host "Bad id: $i" -ForegroundColor Red; exit 1 } }
+if ($ids.Count -gt 1) {
+    $failed = 0
+    foreach ($i in $ids) {
+        $global:LASTEXITCODE = 0
+        try { & $PSCommandPath -Id $i -Yes:$Yes -Delete:$Delete; if ($LASTEXITCODE -ne 0) { $failed++ } }
+        catch { Write-Host "Failed for id $i : $($_.Exception.Message)" -ForegroundColor Red; $failed++ }
+    }
+    Write-Host "$($ids.Count - $failed) of $($ids.Count) done." -ForegroundColor $(if ($failed) { 'Yellow' } else { 'Green' })
+    exit $(if ($failed) { 1 } else { 0 })
+}
+if ($ids.Count -eq 1) { $Id = $ids[0] }
+
 # ---------------------------------------------------------------- pick a file
 if ($Id) {
     # the app passes only the hex id shown in its list - never a filename (no quoting/injection)
-    if ($Id -notmatch '^[0-9a-f]{16}$') { Write-Host "Bad id: $Id" -ForegroundColor Red; exit 1 }
     $m = @(Get-ChildItem -LiteralPath $QuarDir -Filter '*.quarantined' -File -Force -ErrorAction SilentlyContinue | Where-Object { (Get-QuarId $_.Name) -eq $Id })
     if ($m.Count -ne 1) { Write-Host "Expected one quarantined file for id $Id, found $($m.Count)" -ForegroundColor Red; exit 1 }
     $File = $m[0].FullName
@@ -61,6 +97,22 @@ if (-not (Test-Path -LiteralPath $File)) { Write-Host "Quarantined file not foun
 $File = (Resolve-Path -LiteralPath $File).ProviderPath
 if ((Split-Path $File -Parent) -ne $QuarDir -or $File -notlike '*.quarantined') {
     Write-Host "Not a quarantined file from $QuarDir : $File" -ForegroundColor Red; exit 1
+}
+
+# ---------------------------------------------------------------- permanent delete (-Delete)
+if ($Delete) {
+    $dm = $null
+    try { $dm = Get-Content -LiteralPath "$File.json" -Raw | ConvertFrom-Json } catch { }
+    $was = if ($dm -and $dm.originalPath) { [string]$dm.originalPath } else { Split-Path $File -Leaf }
+    if (-not $Yes -and (Read-Host "PERMANENTLY delete $was ? [y/N]") -notmatch '^[yY]$') { Write-Host 'Cancelled - nothing changed.'; exit 0 }
+    Remove-Item -LiteralPath $File -Force
+    Remove-Item -LiteralPath "$File.json" -Force -ErrorAction SilentlyContinue
+    Remove-FromStatus (Split-Path $File -Leaf)
+    # the malware verdict stays cached, so a fresh copy of the same file is still quarantined
+    Add-Activity ([ordered]@{ msg = "DELETED from quarantine by user: $was"; verdict = 'deleted'; path = $was
+                              sha256 = $(if ($dm) { [string]$dm.sha256 } else { '' }); reason = $(if ($dm) { "was quarantined for: $($dm.reason)" } else { '' }) })
+    Write-Host "Permanently deleted: $was" -ForegroundColor Green
+    exit 0
 }
 
 # ---------------------------------------------------------------- read metadata
@@ -109,14 +161,7 @@ Move-Item -LiteralPath $File -Destination $dest
 & "$env:SystemRoot\System32\icacls.exe" $dest /reset | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "WARN: could not reset permissions on the released file (exit $LASTEXITCODE)." -ForegroundColor Yellow }
 Remove-Item -LiteralPath $sidecar -Force -ErrorAction SilentlyContinue
-# drop it from the app's status.json now (the watcher only rewrites it every 30 s)
-$stPath = Join-Path $Root 'Logs\status.json'
-try {
-    $st = Get-Content -LiteralPath $stPath -Raw | ConvertFrom-Json
-    $rid = Get-QuarId (Split-Path $File -Leaf)
-    $st.quarantine = @($st.quarantine | Where-Object { $_.id -ne $rid })
-    $st | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stPath -Encoding UTF8
-} catch { }
+Remove-FromStatus (Split-Path $File -Leaf)
 
 # allowlist the hash: the copy you make next must not be re-quarantined as "known malware"
 $sha = [string](Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLower()
@@ -128,15 +173,10 @@ if (Test-Path -LiteralPath $allowPath) {
 $allow[$sha] = @{ name = $leaf; restoredTime = (Get-Date).ToUniversalTime().ToString('o') }
 $allow | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $allowPath -Encoding UTF8
 
-# record it in the activity log (same daily JSONL the watcher writes; shown in the app's Activity tab)
-try {
-    $shown = if ($origPath) { $origPath } else { $dest }
-    [ordered]@{
-        ts = (Get-Date).ToUniversalTime().ToString('o'); level = 'info'; msg = "RESTORED by user: $shown"
-        verdict = 'restored'; path = $shown; sha256 = $sha; restoredTo = $dest
-        reason = $(if ($meta) { "was quarantined for: $($meta.reason)" } else { '' })
-    } | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $Root ('Logs\filegate-{0:yyyyMMdd}.jsonl' -f (Get-Date))) -Encoding UTF8
-} catch { Write-Host 'WARN: could not write the activity log entry.' -ForegroundColor Yellow }
+# record it in the activity log
+$shown = if ($origPath) { $origPath } else { $dest }
+Add-Activity ([ordered]@{ msg = "RESTORED by user: $shown"; verdict = 'restored'; path = $shown; sha256 = $sha; restoredTo = $dest
+                          reason = $(if ($meta) { "was quarantined for: $($meta.reason)" } else { '' }) })
 
 Write-Host ''
 Write-Host "Released to: $dest" -ForegroundColor Green
@@ -145,3 +185,4 @@ Write-Host "  explorer `"$RestoreDir`"" -ForegroundColor Cyan
 if ($origPath) { Write-Host "  (it came from: $(Split-Path $origPath -Parent))" }
 Write-Host 'Its hash is allowlisted, so FileGate will not quarantine your copy again.'
 Write-Host 'Reminder: this file was flagged as suspicious. Only keep it if you trust it.'
+exit 0

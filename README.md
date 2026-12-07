@@ -141,7 +141,7 @@ Open **FileGate** from the Start menu:
   real-time protection is confirmed on, Sysmon is running and YARA rules are loaded; orange names
   whichever is missing (or *looks stuck*); red *not running*.
 - **Activity** — every file checked and the result (Clean, Quarantined, Logged, Unknown to VirusTotal...).
-- **Quarantine** — what was caught and why; select one → **Restore selected...**.
+- **Quarantine** — what was caught and why. Select one or several (Ctrl/Shift-click, or **Select all**) → **Restore selected...** or **Delete selected permanently...** — one admin prompt for the lot. Deleted files are gone for good; their malware verdict stays remembered, so a fresh copy is still quarantined.
 
 The app only reads; closing it doesn't stop protection (the watcher runs in the background).
 

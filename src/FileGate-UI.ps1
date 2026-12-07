@@ -1,6 +1,6 @@
 # FileGate app window - status, activity and quarantine at a glance. Runs UNELEVATED and
 # only READS: Logs\status.json (written by the watcher) and the daily JSONL logs.
-# The one action, Restore, launches Restore.ps1 elevated (Windows UAC prompt) with an
+# The actions, Restore and Delete, launch Restore.ps1 elevated (Windows UAC prompt) with
 # 16-hex-char id - never a filename, so a malicious filename cannot inject anything.
 # Opened from the Start menu shortcut Setup creates.
 
@@ -193,13 +193,15 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
       <TabItem x:Name="TabQuar" Header="  Quarantine  ">
         <DockPanel Margin="6">
           <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8,0,0">
-            <Button x:Name="BtnRestore" Content="Restore selected..." Padding="14,4" IsEnabled="False"/>
+            <Button x:Name="BtnSelAll" Content="Select all" Padding="14,4"/>
+            <Button x:Name="BtnRestore" Content="Restore selected..." Padding="14,4" Margin="8,0,0,0" IsEnabled="False"/>
+            <Button x:Name="BtnDelete" Content="Delete selected permanently..." Padding="14,4" Margin="8,0,0,0" IsEnabled="False" Foreground="#C62828"/>
             <Button x:Name="BtnRestored" Content="Open Restored folder" Padding="14,4" Margin="8,0,0,0"/>
-            <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#666"
-              Text="Restore asks for admin permission, then puts the file in the Restored folder for you to copy."/>
+            <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#666" TextWrapping="Wrap" MaxWidth="180"
+              Text="Ctrl/Shift-click to pick several."/>
           </StackPanel>
           <DataGrid x:Name="GridQuar" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
-                    SelectionMode="Single" GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
+                    SelectionMode="Extended" GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
             <DataGrid.Columns>
               <DataGridTextColumn Header="Quarantined" Binding="{Binding Time}"   Width="140"/>
               <DataGridTextColumn Header="File"        Binding="{Binding Name}"   Width="200"/>
@@ -224,7 +226,7 @@ $Friendly = @{
     'allowlisted' = 'Allowed (you restored it)'; 'vanished' = 'Removed before check'; 'unchecked' = 'Not checked'
     'quarantine-refused' = 'NOT quarantined (link)'; 'reparse-refused' = 'Suspicious folder swap'
     'quarantined-acl-failed' = 'Quarantined (lock failed)'; 'quarantine-aborted' = 'Quarantine aborted'
-    'logonly' = 'Logged (HackTool/PUP)'; 'cached' = 'Already checked (same file)'; 'restored' = 'Restored (by you)'; 'excluded' = 'Skipped (excluded folder)'
+    'logonly' = 'Logged (HackTool/PUP)'; 'cached' = 'Already checked (same file)'; 'restored' = 'Restored (by you)'; 'deleted' = 'Deleted (by you)'; 'excluded' = 'Skipped (excluded folder)'
 }
 
 function Get-LocalTime([string]$iso) {
@@ -293,26 +295,55 @@ $ui.BtnRefresh.Add_Click({ $null = Update-View })
 $ui.ChkRoutine.Add_Click({ Show-Activity $script:LastAct })
 $ui.BtnLogs.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$LogDir`"" })
 $ui.BtnRestored.Add_Click({ if (Test-Path -LiteralPath $RestoreDir) { Start-Process explorer.exe -ArgumentList "`"$RestoreDir`"" } })
-$ui.GridQuar.Add_SelectionChanged({ $ui.BtnRestore.IsEnabled = ($null -ne $ui.GridQuar.SelectedItem) })
-$ui.BtnRestore.Add_Click({
-    $it = $ui.GridQuar.SelectedItem
-    if (-not $it) { return }
-    $id = [string]$it.Id
-    if ($id -notmatch '^[0-9a-f]{16}$') { [Windows.MessageBox]::Show('Unexpected entry - refresh and try again.', 'FileGate') | Out-Null; return }
-    $q = "Release '$($it.Name)'?`n`nIt was quarantined because:`n$($it.Reason)`n`nOnly restore files you trust. Windows will ask for admin permission next."
-    if ([Windows.MessageBox]::Show($q, 'FileGate - Restore', 'YesNo', 'Warning') -ne 'Yes') { return }
+$ui.GridQuar.Add_SelectionChanged({ $n = $ui.GridQuar.SelectedItems.Count; $ui.BtnRestore.IsEnabled = ($n -gt 0); $ui.BtnDelete.IsEnabled = ($n -gt 0) })
+$ui.BtnSelAll.Add_Click({ $ui.GridQuar.SelectAll(); $ui.GridQuar.Focus() | Out-Null })
+
+function Get-SelectedQuar {
+    # ids only ever go to the elevated script - each must be pure 16-hex (never a filename)
+    $its = @($ui.GridQuar.SelectedItems)
+    foreach ($it in $its) { if ([string]$it.Id -notmatch '^[0-9a-f]{16}$') { [Windows.MessageBox]::Show('Unexpected entry - refresh and try again.', 'FileGate') | Out-Null; return @() } }
+    return $its
+}
+
+function Invoke-QuarAction($its, [string[]]$extra) {
+    # one elevated run for all selected ids = one UAC prompt. Returns the exit code, or $null if cancelled.
+    # ids ride on the command line (17 chars each): fine for hundreds of entries (limit ~32k chars)
     try {
         $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
         $p = Start-Process $ps -Verb RunAs -Wait -PassThru -WindowStyle Hidden `
-            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Root 'Restore.ps1')`"", '-Id', $id, '-Yes')
-        if ($p.ExitCode -eq 0) {
-            [Windows.MessageBox]::Show("Released to the Restored folder. Copy it wherever you want; FileGate won't quarantine it again.", 'FileGate') | Out-Null
-            Start-Process explorer.exe -ArgumentList "`"$RestoreDir`""
-        } else {
-            [Windows.MessageBox]::Show("Restore failed (exit $($p.ExitCode)). See the logs folder.", 'FileGate', 'OK', 'Error') | Out-Null
-        }
-    } catch {
-        [Windows.MessageBox]::Show('Restore cancelled (admin permission was not given).', 'FileGate') | Out-Null
+            -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Root 'Restore.ps1')`"", '-Id', ((@($its) | ForEach-Object { [string]$_.Id }) -join ',')) + $extra)
+        return $p.ExitCode
+    } catch { [Windows.MessageBox]::Show('Cancelled (admin permission was not given).', 'FileGate') | Out-Null; return $null }
+}
+
+function Get-NameList($its) {
+    $names = @($its | Select-Object -First 8 | ForEach-Object { "  - $($_.Name)" })
+    if (@($its).Count -gt 8) { $names += "  ... and $(@($its).Count - 8) more" }
+    return ($names -join "`n")
+}
+
+$ui.BtnRestore.Add_Click({
+    $its = @(Get-SelectedQuar); if ($its.Count -eq 0) { return }
+    $q = if ($its.Count -eq 1) { "Release '$($its[0].Name)'?`n`nIt was quarantined because:`n$($its[0].Reason)" } else { "Release these $($its.Count) files?`n`n$(Get-NameList $its)" }
+    $q += "`n`nOnly restore files you trust. Windows will ask for admin permission next."
+    if ([Windows.MessageBox]::Show($q, 'FileGate - Restore', 'YesNo', 'Warning') -ne 'Yes') { return }
+    $rc = Invoke-QuarAction $its @('-Yes')
+    if ($rc -eq 0) {
+        [Windows.MessageBox]::Show("Released to the Restored folder. Copy them wherever you want; FileGate won't quarantine them again.", 'FileGate') | Out-Null
+        Start-Process explorer.exe -ArgumentList "`"$RestoreDir`""
+    } elseif ($null -ne $rc) {
+        [Windows.MessageBox]::Show("Some or all could not be restored (exit $rc). Anything not released is still listed. See the logs folder.", 'FileGate', 'OK', 'Error') | Out-Null
+    }
+    $null = Update-View
+})
+
+$ui.BtnDelete.Add_Click({
+    $its = @(Get-SelectedQuar); if ($its.Count -eq 0) { return }
+    $q = "PERMANENTLY delete $(if ($its.Count -eq 1) { 'this file' } else { "these $($its.Count) files" })?`n`n$(Get-NameList $its)`n`nThey are gone for good - this cannot be undone. Windows will ask for admin permission next."
+    if ([Windows.MessageBox]::Show($q, 'FileGate - Delete permanently', 'YesNo', 'Warning', 'No') -ne 'Yes') { return }
+    $rc = Invoke-QuarAction $its @('-Delete', '-Yes')
+    if ($null -ne $rc -and $rc -ne 0) {
+        [Windows.MessageBox]::Show("Some or all could not be deleted (exit $rc). Anything left is still listed.", 'FileGate', 'OK', 'Error') | Out-Null
     }
     $null = Update-View
 })
