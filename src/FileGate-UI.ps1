@@ -206,8 +206,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
               Text="Ctrl/Shift-click to pick several."/>
           </StackPanel>
           <Border DockPanel.Dock="Bottom" Margin="0,8,0,0" Padding="8" Background="#F5F5F5" BorderBrush="#DDD" BorderThickness="1">
-            <TextBlock x:Name="QuarFacts" TextWrapping="Wrap" Foreground="#333"
-              Text="Select a file to see its origin check: who signed it, which program created it, and where it was."/>
+            <ScrollViewer MaxHeight="130" VerticalScrollBarVisibility="Auto">
+              <TextBlock x:Name="QuarFacts" TextWrapping="Wrap" Foreground="#333"
+                Text="Select a file to see its origin check: who signed it, which program created it, and where it was."/>
+            </ScrollViewer>
           </Border>
           <DataGrid x:Name="GridQuar" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
                     SelectionMode="Extended" GridLinesVisibility="None" AlternatingRowBackground="#F7F7F7">
@@ -307,7 +309,10 @@ function Update-View {
     $ui.TabQuar.Header  = "  Quarantine ($($quar.Count))  "
     $script:LastAct = $act
     Show-Activity $act
+    # the 15 s refresh replaces the list: keep what you had selected (and the facts you're reading)
+    $keep = @($ui.GridQuar.SelectedItems | ForEach-Object { $_.Id })
     $ui.GridQuar.ItemsSource = $quar
+    foreach ($q in $quar) { if ($keep -contains $q.Id) { [void]$ui.GridQuar.SelectedItems.Add($q) } }
     $ui.Footer.Text = "Updated $(Get-Date -Format 'HH:mm:ss')"
     return @{ running = $running; activity = $act.Count; quarantine = $quar.Count }
 }
@@ -322,6 +327,7 @@ $ui.GridQuar.Add_SelectionChanged({
     $ui.QuarFacts.Text = if (-not $it) { 'Select a file to see its origin check.' }
         elseif (@($it.Facts).Count) { "$($it.Name): $($it.Origin)`n  - " + (@($it.Facts) -join "`n  - ") + "`nThis describes where the file came from. It is not proof the file is safe." }
         else { "$($it.Name): not checked yet - the watcher checks it within a minute." }
+    if ($it -and $n -gt 1) { $ui.QuarFacts.Text = "(showing the first of $n selected files)`n" + $ui.QuarFacts.Text }
 })
 $ui.BtnSelAll.Add_Click({ $ui.GridQuar.SelectAll(); $ui.GridQuar.Focus() | Out-Null })
 
@@ -384,7 +390,7 @@ if ($NoShow) {
     $hidden = @($ui.GridAct.ItemsSource).Count
     $ui.ChkRoutine.IsChecked = $true; Show-Activity $script:LastAct
     "running=$($r.running) activity=$($r.activity) quarantine=$($r.quarantine) banner=$($ui.BannerTitle.Text) shown=$hidden shownAll=$(@($ui.GridAct.ItemsSource).Count) today=$($ui.StToday.Text)"
-    if (@($ui.GridQuar.ItemsSource).Count) { $ui.GridQuar.SelectedIndex = 0; "facts=$($ui.QuarFacts.Text)" }; return
+    if (@($ui.GridQuar.ItemsSource).Count) { $ui.GridQuar.SelectedIndex = 0; "facts=$($ui.QuarFacts.Text)"; $null = Update-View; "kept=$($ui.GridQuar.SelectedItems.Count) factsAfter=$($ui.QuarFacts.Text.Split("`n")[0])" }; return
 }
 $timer.Start()
 $null = $win.ShowDialog()

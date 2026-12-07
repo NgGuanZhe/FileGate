@@ -210,8 +210,18 @@ function Test-ReparseFree([string]$p) {
     # $true when neither the file nor any parent directory is a junction / symlink / mount point.
     # Only these REDIRECT a path. OneDrive folders and files are reparse points too (cloud-file tag)
     # but don't redirect - rejecting every ReparsePoint would refuse to quarantine anything in OneDrive.
+    # Checked from the drive root DOWN: looking at a deeper path first would already go through a
+    # linked folder above it (a directory symlink to \\server\share = network access + login sent).
+    $script:ReparseMissing = $false
+    $chain = New-Object System.Collections.Generic.List[string]
     $cur = $p
     while ($cur) {
+        $chain.Insert(0, $cur)
+        $parent = Split-Path -Parent $cur
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+    foreach ($cur in $chain) {
         try {
             $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -223,10 +233,11 @@ function Test-ReparseFree([string]$p) {
                 $tag = Get-ReparseTag $cur
                 if ($null -eq $tag -or ($tag -band 0x20000000)) { return $false }
             }
-        } catch { return $false }
-        $parent = Split-Path -Parent $cur
-        if (-not $parent -or $parent -eq $cur) { break }
-        $cur = $parent
+        } catch {
+            # tells callers "gone" apart from "a link" (Get-Item reads the entry itself, never follows it)
+            $script:ReparseMissing = $_.Exception -is [Management.Automation.ItemNotFoundException]
+            return $false
+        }
     }
     return $true
 }
@@ -474,7 +485,10 @@ function Invoke-Quarantine([string]$path, [string]$sha256, [string]$reason, [str
             quarantinedTime = (Get-Date).ToUniversalTime().ToString('o')
             quarantinedPath = $dest
             image           = $image
-        } | ConvertTo-Json | Set-Content -LiteralPath ($sidecar + '.tmp') -Encoding UTF8 -ErrorAction Stop
+            # origin check now, not at the next status write: the creating program is often still
+            # running, and a running program's file can't be overwritten or deleted
+            evidence        = $(try { Get-OriginEvidence $dest $path $image } catch { $null })
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ($sidecar + '.tmp') -Encoding UTF8 -ErrorAction Stop
         Move-Item -LiteralPath ($sidecar + '.tmp') -Destination $sidecar -Force -ErrorAction Stop
         } catch {
             Write-Log 'warn' "quarantine record write failed - will recreate: $sidecar ($($_.Exception.Message))"
@@ -552,6 +566,18 @@ function Get-VtAction($v) {
     return 'quarantine'                               # malware-majority, mixed, or unclassifiable -> fail safe
 }
 
+function Test-RiskySpot([string]$lowerPath) {
+    # user-writable or auto-run spots that sit INSIDE trusted trees (AppData, C:\Windows, ProgramData):
+    # never a reason to trust a file. Temp, the C:\Windows dirs any user can drop into (classic
+    # AppLocker bypasses), Startup folders (persistence), browser cache, and Downloads/Desktop even
+    # deep inside (an archive extracted to Downloads\AppData\Local\... carries no download mark).
+    foreach ($w in '\appdata\local\temp\', 'c:\windows\temp\', 'c:\windows\tasks\', 'c:\windows\tracing\', '\spool\drivers\color\',
+                   '\start menu\programs\startup\', '\inetcache\', '\downloads\', '\desktop\') {
+        if ($lowerPath.Contains($w)) { return $true }
+    }
+    return $false
+}
+
 function Get-VtScope([string]$path, [bool]$isPe) {
     # Which files are worth VT quota (free tier: 4/min, 500/day)? Returns 'vt' or a YARA-only reason.
     #   downloaded (MOTW)                                     -> vt (private hash lookup)
@@ -566,11 +592,7 @@ function Get-VtScope([string]$path, [bool]$isPe) {
     if ($isPe -or @($Config.executable_extensions) -contains $ext) {
         $inUpdateDir = $false
         foreach ($s in $Config.vt_signed_skip_paths) { if ($l.Contains($s)) { $inUpdateDir = $true } }
-        # user-writable spots inside those trees never skip: Temp, and the C:\Windows dirs any user
-        # can drop files into (classic AppLocker-bypass locations)
-        foreach ($w in '\appdata\local\temp\', 'c:\windows\temp\', 'c:\windows\tasks\', 'c:\windows\tracing\', '\spool\drivers\color\') {
-            if ($l.Contains($w)) { $inUpdateDir = $false }
-        }
+        if (Test-RiskySpot $l) { $inUpdateDir = $false }
         if ($inUpdateDir) {
             $sig = $null
             try { $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop } catch { }
@@ -873,9 +895,21 @@ function Get-SignerInfo([string]$p) {
     $subj = [string]$s.SignerCertificate.Subject
     # publisher = the CA-verified organisation (O=) + country (C=); CN= only when a cert has no O=.
     # Exact comparison, no fuzzy matching: "Overwolf Software LLC" is NOT "Overwolf Ltd".
-    $get = { param($k) if ($subj -match "(?:^|,\s*)$k=(?:`"((?:[^`"]|`"`")*)`"|([^,]*))") { if ($Matches[1]) { $Matches[1] -replace '""', '"' } else { $Matches[2].Trim() } } }
-    $org = & $get 'O'; if (-not $org) { $org = & $get 'CN' }
-    return @{ state = [string]$s.Status; subject = $subj; org = [string]$org; id = "$org|$(& $get 'C')" }
+    # Parsed left to right, one field after another (\G), so a quoted value like OU="Sales, O=X, C=IL"
+    # is consumed whole and can't pose as the real O=/C=. Anything unparsed -> no publisher (no guess).
+    $rdn = @{}; $pos = 0
+    foreach ($m in [regex]::Matches($subj, '\G(?:^|[,+]\s*)([A-Za-z0-9.]+)=(?:"((?:[^"]|"")*)"|([^,+]*))')) {
+        $k = $m.Groups[1].Value.ToUpper()
+        $v = if ($m.Groups[2].Success) { $m.Groups[2].Value -replace '""', '"' } else { $m.Groups[3].Value.Trim() }
+        $rdn[$k] = if ($rdn.ContainsKey($k)) { "$($rdn[$k])|$v" } else { $v }
+        $pos = $m.Index + $m.Length
+    }
+    if ($pos -ne $subj.Length) { $rdn.Clear() }
+    $kind = if ($rdn['O']) { 'O' } elseif ($rdn['CN']) { 'CN' } else { '' }
+    $org = if ($kind) { [string]$rdn[$kind] } else { '' }
+    # tagged O:/CN: so a person's CN never equals some company's O=; empty -> never "same publisher"
+    $id = if ($org) { "${kind}:$org|$($rdn['C'])" } else { '' }
+    return @{ state = [string]$s.Status; subject = $subj; org = $(if ($org) { $org } else { '(unreadable publisher)' }); id = $id }
 }
 
 function Get-OriginEvidence([string]$file, [string]$origPath, [string]$image) {
@@ -897,19 +931,22 @@ function Get-OriginEvidence([string]$file, [string]$origPath, [string]$image) {
     if (-not $image) { $facts.Add('Created by: not recorded') }
     # never touch a network path from this elevated process: it would send this PC's login to that server
     elseif ($image.StartsWith('\\') -or $image -notmatch '^[A-Za-z]:\\' -or $(try { [IO.DriveInfo]::new($image.Substring(0, 1)).DriveType -eq 'Network' } catch { $true })) { $facts.Add($(if ($image.Contains('\')) { "Created by: $image - a network or unusual path, not checked" } else { "Created by: $image (a Windows system process - no program file to check)" })) }
-    elseif (-not (Test-Path -LiteralPath $image -PathType Leaf)) { $facts.Add("Created by: $image - no longer on disk, can't check it") }
+    elseif (-not (Test-ReparseFree $image)) { $facts.Add($(if ($script:ReparseMissing) { "Created by: $image - no longer on disk, can't check it" } else { "Created by: $image - its path now goes through a link, not checked" })) }
+    elseif (-not (Test-Path -LiteralPath $image -PathType Leaf)) { $facts.Add("Created by: $image - not a file, can't check it") }
     else { $c = Get-SignerInfo $image; $facts.Add("Created by: $image - " + (& $sigText $c)) }
-    $same = $f.state -eq 'Valid' -and $c -and $c.state -eq 'Valid' -and $f.id -eq $c.id
+    $same = $f.state -eq 'Valid' -and $c -and $c.state -eq 'Valid' -and $f.id -and $f.id -eq $c.id
     if ($f.state -eq 'Valid' -and $c -and $c.state -eq 'Valid') {
         $facts.Add($(if ($same) { 'Same publisher as the program that created it' } else { "DIFFERENT publisher from the program that created it ($($f.org) vs $($c.org))" }))
     }
     $motw = Test-Motw $file
     if ($motw) { $facts.Add('Downloaded from the internet (mark-of-the-web)') }
-    $l = $origPath.ToLower(); $place = 'other'
-    foreach ($s in @($Config.vt_signed_skip_paths) + 'c:\programdata\') { if ($l.Contains($s)) { $place = 'app' } }
-    foreach ($w in '\appdata\local\temp\', 'c:\windows\temp\', 'c:\windows\tasks\', 'c:\windows\tracing\', '\spool\drivers\color\', '\downloads\', '\desktop\') { if ($l.Contains($w)) { $place = 'risky' } }
-    try { if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($origPath)).DriveType -eq 'Removable') { $place = 'risky' } } catch { }
-    $facts.Add('Location: ' + $(switch ($place) { 'app' { 'a program/app folder' } 'risky' { 'a download, temp, desktop or removable-drive spot' } default { 'neither a program folder nor a download/temp spot' } }))
+    $l = ([string]$origPath).ToLower(); $place = if ($l) { 'other' } else { 'unknown' }
+    if ($l) {
+        foreach ($s in @($Config.vt_signed_skip_paths) + 'c:\programdata\') { if ($l.Contains($s)) { $place = 'app' } }
+        if (Test-RiskySpot $l) { $place = 'risky' }
+        try { if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($origPath)).DriveType -eq 'Removable') { $place = 'risky' } } catch { }
+    }
+    $facts.Add('Location: ' + $(switch ($place) { 'app' { 'a program/app folder' } 'risky' { 'a download, temp, desktop, startup, browser-cache or removable-drive spot' } 'unknown' { 'unknown (quarantine record was rebuilt)' } default { 'neither a program folder nor a download/temp spot' } }))
     $facts.Add('Checked ' + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
     $summary = if ($f.state -eq 'HashMismatch' -or ($c -and $c.state -eq 'HashMismatch')) { 'Warning signs: a broken signature - do not restore' }
                elseif ($same -and $place -eq 'app' -and -not $motw) { "Matches a normal $($f.org) update (origin only, not proof it's safe)" }
@@ -931,7 +968,7 @@ function Write-Status {
             $m = $null
             try { $m = Get-Content -LiteralPath ($_.FullName + '.json') -Raw | ConvertFrom-Json } catch { }
             # origin evidence: gathered once (also for files quarantined before this version), kept in the record
-            if ($m -and $m.originalPath -and -not $m.evidence) {
+            if ($m -and -not $m.evidence) {
                 try {
                     $m | Add-Member -NotePropertyName evidence -NotePropertyValue (Get-OriginEvidence $_.FullName ([string]$m.originalPath) ([string]$m.image)) -Force
                     $sc = $_.FullName + '.json'

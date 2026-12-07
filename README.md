@@ -58,7 +58,7 @@ FileGate app (Start menu, runs as you, read-only)
   | Executable / DLL anywhere else — signed or not (Downloads, Desktop, Temp, USB, torrents) | ✓ | ✓ |
   | Script outside dev/app-update folders (Startup, Temp, Desktop, ProgramData, USB...) | ✓ | ✓ |
   | Script inside `node_modules`, `site-packages`, VS Code extensions, app-update folders | ✓ | — |
-  | Validly signed executable, not downloaded, in `C:\Windows`, `C:\Program Files*` or `AppData` app folders (Windows/app updates, installers) — except Temp and the user-writable `C:\Windows` spots | ✓ | — |
+  | Validly signed executable, not downloaded, in `C:\Windows`, `C:\Program Files*` or `AppData` app folders (Windows/app updates, installers) — except Temp, the user-writable `C:\Windows` spots, Startup folders, browser cache and anything under a `Downloads`/`Desktop` folder | ✓ | — |
 
   A known-malware hash seen again (second copy, re-extracted zip) is quarantined instantly
   with no VT lookup. A YARA malware-rule match quarantines straight away — unless the file is
