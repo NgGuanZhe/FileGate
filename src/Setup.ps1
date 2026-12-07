@@ -354,18 +354,23 @@ if (-not $UpdateRules) {
     $sh.Description = 'Turn FileGate off (stays off) or back on'
     $sh.WorkingDirectory = $env:SystemRoot
     $sh.Save()
-    # tray icon at every sign-in (all users' Startup folder; runs unelevated as whoever signs in)
-    $trayLnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\FileGate Tray.lnk"
-    $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($trayLnk)
-    $sh.TargetPath = $ps
-    $sh.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`" -Tray"
-    $sh.IconLocation = "$env:SystemRoot\System32\shell32.dll,47"
-    $sh.Description = 'FileGate status icon (notification area)'
-    $sh.WorkingDirectory = $env:SystemRoot
-    $sh.Save()
-    # show it now too - via Explorer, so it runs as you UNELEVATED (Setup itself is elevated);
-    # a tray icon that is already running just exits (one per session)
-    Start-Process "$env:SystemRoot\explorer.exe" -ArgumentList "`"$trayLnk`""
+    # tray icon: its own scheduled task - runs as you, UNELEVATED (Limited), at every sign-in.
+    # Setup starts it now through the same task (launching it straight from this elevated window
+    # would make it elevated; going via Explorer proved unreliable).
+    Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\FileGate Tray.lnk" -Force -ErrorAction SilentlyContinue   # older installs
+    $trayAction = New-ScheduledTaskAction -Execute $ps -WorkingDirectory $env:SystemRoot `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`" -Tray"
+    $traySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName 'FileGate Tray' -Action $trayAction -Settings $traySettings -Force `
+        -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) `
+        -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited) | Out-Null
+    # swap in the new version: close any running icon (else the new one sees it and exits)
+    Stop-ScheduledTask -TaskName 'FileGate Tray' -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*FileGate-UI.ps1*-Tray*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-ScheduledTask -TaskName 'FileGate Tray'
+    Write-Host 'Status icon started (notification area - click ^ by the clock).' -ForegroundColor Green
     # Settings -> Apps entry with a normal Uninstall button
     $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FileGate'
     New-Item -Path $arp -Force | Out-Null
