@@ -309,9 +309,14 @@ if (-not $UpdateRules) {
 }
 
 # ---------------------------------------------------------------- scheduled task
+# Hidden PowerShell goes through "conhost.exe --headless": with Windows Terminal as the default
+# terminal (Win11), -WindowStyle Hidden still opens a terminal window - and closing it would kill
+# the process. Headless conhost never opens one (verified).
+$conhost = "$env:SystemRoot\System32\conhost.exe"
+$psExe   = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 if (-not $UpdateRules) {
-    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Root\Watcher.ps1`""
+    $action = New-ScheduledTaskAction -Execute $conhost `
+        -Argument "--headless `"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Root\Watcher.ps1`""
     # ExecutionTimeLimit 0 = no 72h default kill: the watcher is meant to run until logoff
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -340,8 +345,8 @@ if (-not $UpdateRules) {
     $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $lnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\FileGate.lnk"
     $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
-    $sh.TargetPath = $ps
-    $sh.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`""
+    $sh.TargetPath = $conhost
+    $sh.Arguments = "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`""
     $sh.IconLocation = "$env:SystemRoot\System32\shell32.dll,47"
     $sh.Description = 'FileGate - status, activity and quarantine'
     $sh.WorkingDirectory = $env:SystemRoot   # an open window must not hold the install dir (uninstall)
@@ -358,8 +363,8 @@ if (-not $UpdateRules) {
     # Setup starts it now through the same task (launching it straight from this elevated window
     # would make it elevated; going via Explorer proved unreliable).
     Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\FileGate Tray.lnk" -Force -ErrorAction SilentlyContinue   # older installs
-    $trayAction = New-ScheduledTaskAction -Execute $ps -WorkingDirectory $env:SystemRoot `
-        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`" -Tray"
+    $trayAction = New-ScheduledTaskAction -Execute $conhost -WorkingDirectory $env:SystemRoot `
+        -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$Root\FileGate-UI.ps1`" -Tray"
     $traySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName 'FileGate Tray' -Action $trayAction -Settings $traySettings -Force `

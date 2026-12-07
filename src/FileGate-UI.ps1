@@ -99,7 +99,8 @@ if ($Tray) {
                 off = New-ShieldIcon '#C62828' 'cross'; paused = New-ShieldIcon '#C62828' 'pause' }
     $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $ni = New-Object Windows.Forms.NotifyIcon
-    $openApp = { Start-Process $ps -WorkingDirectory $env:SystemRoot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', "`"$(Join-Path $Root 'FileGate-UI.ps1')`"") }
+    # via headless conhost: no terminal window even when Windows Terminal is the default terminal
+    $openApp = { Start-Process "$env:SystemRoot\System32\conhost.exe" -WorkingDirectory $env:SystemRoot -ArgumentList "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `"$(Join-Path $Root 'FileGate-UI.ps1')`"" }
     $menu = New-Object Windows.Forms.ContextMenuStrip
     [void]$menu.Items.Add('Open FileGate', $null, $openApp)
     [void]$menu.Items.Add('Turn FileGate on / off...', $null, { Start-Process $ps -WorkingDirectory $env:SystemRoot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Root 'Toggle.ps1')`"") })
