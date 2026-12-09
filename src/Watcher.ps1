@@ -33,6 +33,7 @@ $FileGateVersion  = '3.6'   # the one version string (Setup reads it from here f
 $script:lastVt     = [datetime]::MinValue
 $script:Pending    = @{}   # lower-case path -> file waiting for stability
 $script:VtPoll     = @()   # pending VT analysis polls
+$script:VtQueue    = @()   # YARA done, waiting for a VT lookup slot (one per vt_min_interval_sec)
 $script:RetryQueue = @()   # locked-file retries
 $script:Deferred   = @()   # VT unavailable (quota/offline): retried later
 $script:DeferredFirst = $null
@@ -163,6 +164,7 @@ function Save-State {
             vtPoll     = $script:VtPoll
             retryQueue = $script:RetryQueue
             deferred   = $script:Deferred
+            vtQueue    = $script:VtQueue
         } | ConvertTo-Json -Depth 8 | Set-Content -Path $tmp -Encoding UTF8
         Move-Item -LiteralPath $tmp -Destination $StatePath -Force
     } catch { Write-Log 'warn' "state save failed: $($_.Exception.Message)" }
@@ -674,8 +676,12 @@ function Add-Deferred([string]$path, [string]$image, [bool]$isPe) {
     $script:Deferred += @{ path = $path; image = $image; isPe = $isPe; firstTicks = $first; dueTicks = $now + 600 * $TicksPerSec }
 }
 
-function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false, $created = $null) {
+function Test-VtSlotFree { ((Get-Date) - $script:lastVt).TotalSeconds -ge $Config.vt_min_interval_sec }
+
+function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false, $created = $null, [switch]$VtNow) {
+    # -VtNow: called from the VT queue with the rate slot free (look up now, don't queue again)
     $hold = $null
+    Update-Heartbeat   # a burst of hundreds of settled files is checked in one loop pass
     # $created may come back from state.json as text after a restart: accept a date or nothing
     $c = $null
     if ($created -is [datetime]) { $c = $created.ToUniversalTime() }
@@ -796,6 +802,15 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             }
             Set-CacheVerdict $sha 'yara-only-clean' $scanRules
             Write-Log 'info' "yara clean, $scope : $path" @{ verdict = 'clean'; sha256 = $sha; image = $image }
+            return
+        }
+        # rate slot busy (or others already waiting): queue the lookup and move on, so the next file's
+        # YARA scan - and any quarantine - doesn't wait behind VT. The queue re-runs this whole check
+        # later (file gone, changed or allowlisted by then is handled like any new file).
+        if (-not $VtNow -and (@($script:VtQueue).Count -gt 0 -or -not (Test-VtSlotFree))) {
+            if (@($script:VtQueue | Where-Object { $_.path -eq $path }).Count -eq 0) {
+                $script:VtQueue += @{ path = $path; image = $image; isPe = $isPe; created = $c; deferredFirst = $script:DeferredFirst }
+            }
             return
         }
         $v = Get-VtVerdict $sha
@@ -1013,7 +1028,7 @@ function Write-Status {
             defenderRtp = $script:rtp; vtKey = [bool]$Config.vt_api_key; vtUsedToday = $used; vtCap = $Config.vt_daily_cap
             sysmon = ((Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status -eq 'Running') -and ($script:channelOk -ne $false)
             yara = (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) -and (Test-Path -LiteralPath (Join-Path $BinDir 'yara64.exe')) -and ($script:yaraOk -eq $true)
-            waiting = $script:Pending.Count + @($script:Deferred).Count + @($script:VtPoll).Count + @($script:RetryQueue).Count
+            waiting = $script:Pending.Count + @($script:Deferred).Count + @($script:VtPoll).Count + @($script:RetryQueue).Count + @($script:VtQueue).Count
             quarantine = $q
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
         Move-Item -LiteralPath $tmp -Destination (Join-Path $LogDir 'status.json') -Force
@@ -1121,6 +1136,7 @@ try {
         if ($raw.vtPoll)     { foreach ($e in @($raw.vtPoll))     { $script:VtPoll     += (ConvertTo-Hashtable $e) } }
         if ($raw.retryQueue) { foreach ($e in @($raw.retryQueue)) { $script:RetryQueue += (ConvertTo-Hashtable $e) } }
         if ($raw.deferred)   { foreach ($e in @($raw.deferred))   { $script:Deferred   += (ConvertTo-Hashtable $e) } }
+        if ($raw.vtQueue)    { foreach ($e in @($raw.vtQueue))    { $script:VtQueue    += (ConvertTo-Hashtable $e) } }
     }
 } catch {
     # corrupt state: keep the evidence, resume from the OLDEST surviving event (over-check, never under-check)
@@ -1219,6 +1235,15 @@ while ($true) {
             }
             $script:DeferredFirst = [int64]$d.firstTicks
             Process-File $d.path $d.image 0 ([bool]$d.isPe)   # re-adds itself to Deferred if VT is still unavailable
+            $script:DeferredFirst = $null
+        }
+
+        # --- 3b. one queued VT lookup, only when the rate slot is free (never sleeps waiting for it)
+        if (@($script:VtQueue).Count -gt 0 -and (Test-VtSlotFree)) {
+            $q = $script:VtQueue[0]
+            $script:VtQueue = @($script:VtQueue | Select-Object -Skip 1)
+            $script:DeferredFirst = if ($q.deferredFirst) { [int64]$q.deferredFirst } else { $null }   # keeps the 3-day give-up
+            Process-File $q.path $q.image 0 ([bool]$q.isPe) $q.created -VtNow
             $script:DeferredFirst = $null
         }
 

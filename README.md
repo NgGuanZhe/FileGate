@@ -225,7 +225,7 @@ mechanisms. Planned after the core gate has run stable.
 
 - FileGate acts **after** a file is written and settled — a program can already be running by then.
   Defender (or another real-time antivirus) is the blocking layer.
-- One loop does everything: a burst of files needing VirusTotal (4/min free tier) delays later checks.
+- VirusTotal allows 4 lookups a minute (free tier). Every new file is YARA-scanned as soon as it settles (a YARA hit is quarantined immediately); files that also need VT wait in a queue that takes one lookup whenever the rate allows, so a burst (hundreds of files from one update) delays only their VT verdicts, not other files' checks.
 - The watcher runs while the installing account is signed in; Sysmon keeps logging meanwhile and the
   watcher catches up from the 64 MB event log at next sign-in.
 - Logs, `status.json` and `Restored\` are readable by all local users (paths and file names of what
