@@ -676,7 +676,13 @@ function Add-Deferred([string]$path, [string]$image, [bool]$isPe) {
     $script:Deferred += @{ path = $path; image = $image; isPe = $isPe; firstTicks = $first; dueTicks = $now + 600 * $TicksPerSec }
 }
 
-function Test-VtSlotFree { ((Get-Date) - $script:lastVt).TotalSeconds -ge $Config.vt_min_interval_sec }
+function Test-VtSlotFree {
+    # busy while today's lookup cap is spent, too: files needing VT then wait in the queue (YARA-scanned
+    # once) until the day rolls over, instead of cycling through the 10-min deferred retry - which
+    # re-ran YARA on every one of them each time (2,000 files after one big update = all-day scanning)
+    if ($script:vtDay -eq (Get-Date).ToString('yyyyMMdd') -and $script:vtCount -ge $Config.vt_daily_cap) { return $false }
+    ((Get-Date) - $script:lastVt).TotalSeconds -ge $Config.vt_min_interval_sec
+}
 
 function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false, $created = $null, [switch]$VtNow) {
     # -VtNow: called from the VT queue with the rate slot free (look up now, don't queue again)
