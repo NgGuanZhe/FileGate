@@ -427,11 +427,18 @@ if (-not $UpdateRules) {
     }
     if ($passed) {
         Write-Host 'SELF-TEST PASSED: Sysmon saw the file, YARA flagged it, and it was quarantined, locked and recorded.' -ForegroundColor Green
-        # tidy up: only this run's test file (exact name found above) and its record; the app's list
-        # updates on the watcher's next status write (within 30 s)
-        Remove-Item -LiteralPath $qf[0].FullName, ($qf[0].FullName + '.json') -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $qf[0].FullName) { Write-Host '(Could not remove the test file from quarantine - delete it in the FileGate app.)' -ForegroundColor Yellow }
-        else { Write-Host '(Test file removed from quarantine.)' -ForegroundColor DarkGray }
+        # tidy up: this run's test file, plus any left by an earlier run that failed (quarantined after
+        # Setup gave up). Only files whose record says they came from the admin-only selftest folder -
+        # never something merely named like a test file. The app's list updates within 30 s.
+        $selftestDir = (Join-Path $Root 'selftest').TrimEnd('\') + '\'
+        $tests = @(Get-ChildItem -LiteralPath (Join-Path $Root 'Quarantine') -Filter '*.quarantined' -File -Force -ErrorAction SilentlyContinue | Where-Object {
+            $m = $null; try { $m = Get-Content -LiteralPath ($_.FullName + '.json') -Raw | ConvertFrom-Json } catch { }
+            $m -and ([string]$m.originalPath).StartsWith($selftestDir, [StringComparison]::OrdinalIgnoreCase)
+        })
+        foreach ($t in $tests) { Remove-Item -LiteralPath $t.FullName, ($t.FullName + '.json') -Force -ErrorAction SilentlyContinue }
+        $left = @($tests | Where-Object { Test-Path -LiteralPath $_.FullName }).Count
+        if ($left -gt 0) { Write-Host "(Could not remove $left test file(s) from quarantine - delete them in the FileGate app.)" -ForegroundColor Yellow }
+        else { Write-Host "(Test file removed from quarantine$(if ($tests.Count -gt 1) { ", plus $($tests.Count - 1) left by an earlier run" }).)" -ForegroundColor DarkGray }
     } else {
         Write-Host "SELF-TEST FAILED: the test file was not quarantined within $([int]($i * 2)) s." -ForegroundColor Red
         Write-Host "Check $Root\Logs\filegate-$(Get-Date -Format yyyyMMdd).jsonl and the Sysmon service, then re-run Setup." -ForegroundColor Red
