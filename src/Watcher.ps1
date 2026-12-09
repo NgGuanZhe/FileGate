@@ -594,6 +594,7 @@ function Get-VtScope([string]$path, [bool]$isPe) {
     #   executable otherwise - incl. SIGNED ones in Downloads, Desktop, Temp, USB, torrents
     #     (no MOTW there; stolen code-signing certs are real)  -> vt
     #   script in dev/app-update paths                        -> yara-only (npm install = thousands of .js)
+    #   script in Program Files (admin-only; app updates)     -> yara-only (an Acrobat update = ~800 .js)
     #   script anywhere else (Startup, Temp, ...)             -> vt
     if (Test-Motw $path) { return 'vt' }
     $ext = [IO.Path]::GetExtension($path).ToLower()
@@ -613,6 +614,16 @@ function Get-VtScope([string]$path, [bool]$isPe) {
     # the hash, so a lookup only burns quota and queues real checks behind it. Downloaded .lnk = MOTW above.
     if ($ext -eq '.lnk') { return 'yara-only (local shortcut)' }
     foreach ($s in $Config.vt_script_skip_paths) { if ($l.Contains($s)) { return "yara-only (script in $s)" } }
+    # Program Files is admin-only: a script there was put there by an installer/updater (an Acrobat
+    # update drops ~800 .js) - one VT lookup each would queue every new file behind them for hours.
+    # C:\Windows is NOT included: several of its folders are user-writable.
+    # Limit: trusts the default Program Files ACL; a badly installed app with a user-writable folder
+    # there would get YARA-only for scripts too. Per-folder ACL check if that ever matters.
+    if (-not (Test-RiskySpot $l)) {
+        foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ } | Select-Object -Unique) {
+            if ($l.StartsWith($pf.ToLower().TrimEnd('\') + '\')) { return 'yara-only (script in Program Files)' }
+        }
+    }
     return 'vt'
 }
 

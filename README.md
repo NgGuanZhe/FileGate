@@ -57,7 +57,7 @@ FileGate app (Start menu, runs as you, read-only)
   | Anything downloaded (mark-of-the-web) | ✓ | ✓ |
   | Executable / DLL anywhere else — signed or not (Downloads, Desktop, Temp, USB, torrents) | ✓ | ✓ |
   | Script outside dev/app-update folders (Startup, Temp, Desktop, ProgramData, USB...) | ✓ | ✓ |
-  | Script inside `node_modules`, `site-packages`, VS Code extensions, app-update folders | ✓ | — |
+  | Script inside `node_modules`, `site-packages`, VS Code extensions, app-update folders, or `Program Files` (admin-only; an Acrobat update drops ~800 `.js`) | ✓ | — |
   | Validly signed executable, not downloaded, in `C:\Windows`, `C:\Program Files*` or `AppData` app folders (Windows/app updates, installers) — except Temp, the user-writable `C:\Windows` spots, Startup folders, browser cache and anything under a `Downloads`/`Desktop` folder | ✓ | — |
 
   A known-malware hash seen again (second copy, re-extracted zip) is quarantined instantly
