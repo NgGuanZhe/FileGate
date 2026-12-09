@@ -21,6 +21,13 @@ Cracked-software policy: detections that are mostly *HackTool/PUP-class* (KMS ac
 keygens) are **logged, not quarantined** — AV vendors flag those even when they're
 harmless, and the classification names tell them apart from actual malware.
 
+A few community YARA rules are treated the same way (`yara_soft_rules` in `config.json`: logged, and
+VirusTotal decides) because they were shown to fire on clean, signed software: `CAPE_Risepro` matches
+a standard C++ string routine (20 clean files on a test PC — Samsung DeX, Sogou Pinyin) and
+`CAPE_Bumblebeeshellcode_1` matches `setPath` plus the LZMA decoder every installer carries
+(Overwolf's installer). Remove a name to make it quarantine again; add one if a rule keeps hitting
+something you trust. Older installs pick up the default automatically; an explicit `[]` is kept.
+
 Layered on top of, not instead of: **keep your real-time antivirus on.** FileGate is the
 second gate, not the first.
 

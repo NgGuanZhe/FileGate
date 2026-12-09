@@ -12,6 +12,7 @@
   "vt_signed_skip_paths": ["\\appdata\\local\\", "\\appdata\\roaming\\", "c:\\windows\\", "c:\\program files\\", "c:\\program files (x86)\\"],
   "vt_script_skip_paths": ["\\node_modules\\", "\\site-packages\\", "\\.vscode\\extensions\\", "\\appdata\\local\\programs\\", "\\appdata\\roaming\\npm\\"],
   "yara_logonly_name_tokens": ["HACKTOOL", "HKTL", "PUA", "PUP", "KEYGEN", "KMS", "ACTIVATOR"],
+  "yara_soft_rules": ["CAPE_Risepro", "CAPE_Bumblebeeshellcode_1"],
   "yara_malware_name_tokens": ["MALWARE", "TROJAN", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE", "WIPER", "IMPLANT", "LOADER", "RAT"],
   "vt_malware_class_tokens": ["TROJAN", "TROJ", "STEALER", "BACKDOOR", "RANSOM", "WORM", "VIRUS", "MINER", "ROOTKIT", "DROPPER", "DOWNLOADER", "SPYWARE", "MALWARE", "RAT", "PSW", "KEYLOGGER", "SPY"],
   "vt_nuisance_class_tokens": ["HACKTOOL", "RISKTOOL", "NOT-A-VIRUS", "NOTAVIRUS", "PUA", "PUP", "KEYGEN", "KMS", "ADWARE"],

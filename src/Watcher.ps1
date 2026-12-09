@@ -87,6 +87,12 @@ if ($bad.Count -gt 0) {
     } catch { }
     exit 1
 }
+# settings added in later versions: config.json is never overwritten, so a missing key takes the
+# shipped default (config.example.json, installed next to it). An explicit [] in config.json is kept.
+if ($Config -and $null -eq $Config.yara_soft_rules) {
+    $ex = $null; try { $ex = Get-Content (Join-Path $Root 'config.example.json') -Raw | ConvertFrom-Json } catch { }
+    $Config | Add-Member -NotePropertyName yara_soft_rules -NotePropertyValue @($(if ($ex) { $ex.yara_soft_rules })) -Force
+}
 # clamp numerics; normalize lists (tokens upper-case, extensions/paths lower-case)
 $Config.poll_seconds        = [Math]::Max(1, [int]$Config.poll_seconds)
 $Config.vt_daily_cap        = [Math]::Max(0, [int]$Config.vt_daily_cap)
@@ -554,6 +560,9 @@ function Repair-Quarantine {
 
 # ---------------------------------------------------------------- classification
 function Test-LogOnlyToken([string]$ruleName) {
+    # yara_soft_rules: exact names of rules shown to hit clean software (generic code as a family
+    # marker) - logged and left to VT like a HackTool hit, whatever tokens the name carries.
+    if (@($Config.yara_soft_rules) -contains $ruleName) { return $true }
     # Token match, not substring. Any malware-class name token => never log-only;
     # a rule like MAL_Cheat_Loader_Stealer must quarantine even though it carries "Cheat".
     $toks = @(($ruleName.ToUpper()) -split '[^A-Z0-9]+')
