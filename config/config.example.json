@@ -3,6 +3,7 @@
   "poll_seconds": 3,
   "exclude_paths": [],
   "vt_daily_cap": 450,
+  "vt_reserve_high": 150,
   "vt_min_interval_sec": 16,
   "upload_enabled": false,
   "upload_extensions": [".exe", ".dll", ".msi", ".scr", ".com", ".pif", ".cpl", ".iso", ".jar", ".msix", ".appx"],

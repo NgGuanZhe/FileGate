@@ -72,6 +72,20 @@ FileGate app (Start menu, runs as you, read-only)
   validly signed: then VT gets a second opinion, and only a definite VT clean lets it through
   (logged and shown as a pop-up; re-checked after 7 days). Unknown to VT, no key or no quota →
   quarantined as usual. When VT is offline or the quota is spent, files wait in a retry queue.
+
+  **VT queue by risk.** Files waiting for a lookup are taken in risk order, and the daily cap is
+  split so one big install can't starve your downloads:
+
+  | Priority | Which files | Daily lookups | If they run out |
+  |---|---|---|---|
+  | 0 | YARA HackTool/crack hit (VT decides if a stealer rides along) | all 450 | wait for tomorrow |
+  | 1 | Downloaded, or in Downloads/Desktop/Temp/Startup/browser cache, USB or network drive; unsigned program elsewhere | all 450 | wait for tomorrow |
+  | 2 | The same risky places, but part of a burst (>20 files from one program in 10 min, e.g. a zip unpacked in Downloads) | all 450 | wait for tomorrow |
+  | 3 | Low-risk: scripts and signed programs in ordinary folders, bursts of programs there (game/SDK installs) | 450 − `vt_reserve_high` (150) = 300 | YARA's verdict alone, logged |
+
+  Risky files are never skipped: a burst only moves them back in the line. Identical copies in the
+  queue (one helper file written to 25 folders) share one lookup. The app shows the split
+  ("150 kept for downloads and risky files").
   No key = YARA-only mode (still useful).
 - Privacy: YARA is fully local. VirusTotal lookups send only the file's hash. **Uploading** unknown
   executables is **off by default** — Setup asks (VirusTotal shares uploaded files with security

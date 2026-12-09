@@ -346,7 +346,7 @@ function Update-View {
     $ui.Banner.Background = $h.color; $ui.BannerTitle.Text = $h.title; $ui.BannerSub.Text = $h.sub
     $ui.StWatcher.Text  = 'Watcher:  ' + $(if ($running) { 'running' } else { 'NOT running' }) + $(if ($st) { "   (last update $(Get-LocalTime $st.heartbeat), $($st.version))" } else { '' })
     $ui.StDefender.Text = $(if ($st) { "File sensor (Sysmon):  $(if ($st.sysmon) { 'running' } else { 'NOT running' })     YARA rules:  $(if ($st.yara) { 'loaded' } else { 'MISSING' })`n" } else { '' }) + 'Defender real-time protection:  ' + $(if (-not $st -or $null -eq $st.defenderRtp) { 'unknown' } elseif ($st.defenderRtp) { 'on' } else { 'OFF' })
-    $ui.StVt.Text       = 'VirusTotal:  ' + $(if (-not $st) { 'unknown' } elseif (-not $st.vtKey) { 'no API key (YARA-only mode)' } else { "$($st.vtUsedToday) of $($st.vtCap) lookups used today" })
+    $ui.StVt.Text       = 'VirusTotal:  ' + $(if (-not $st) { 'unknown' } elseif (-not $st.vtKey) { 'no API key (YARA-only mode)' } else { "$($st.vtUsedToday) of $($st.vtCap) lookups used today" + $(if ($null -ne $st.vtReserve) { " ($($st.vtReserve) kept for downloads and risky files" + $(if ([int]$st.vtLowUsed -ge [int]$st.vtCap - [int]$st.vtReserve) { '; share for app files used up - those get YARA only until tomorrow' } else { '' }) + ')' } else { '' }) })
     $ui.StQuar.Text     = "Quarantined files:  $($quar.Count)"
     $ui.StWaiting.Text  = 'Files waiting for a verdict:  ' + $(if ($st) { $st.waiting } else { 'unknown' })
     $ui.StToday.Text    = "Checked today:  $($todayRows.Count)   (quarantined: $(@($todayRows | Where-Object { $_.Result -like 'Quarantined*' }).Count))"
