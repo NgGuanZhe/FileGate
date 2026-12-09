@@ -35,7 +35,6 @@ $script:Pending    = @{}   # lower-case path -> file waiting for stability
 $script:VtPoll     = @()   # pending VT analysis polls
 $script:VtQueue    = @()   # YARA done, waiting for a VT lookup slot (one per vt_min_interval_sec)
 $script:Burst      = @{}   # creating program -> files needing VT in the current 10-min window
-$script:vtLow      = 0     # today's lookups for low-risk files (they share cap - vt_reserve_high)
 $script:RetryQueue = @()   # locked-file retries
 $script:Deferred   = @()   # VT unavailable (quota/offline): retried later
 $script:DeferredFirst = $null
@@ -171,7 +170,7 @@ function Save-State {
         $tmp = $StatePath + '.tmp'
         @{
             bookmark   = [long]$script:State.bookmark
-            vt         = @{ day = $script:vtDay; n = [int]$script:vtCount; low = [int]$script:vtLow }
+            vt         = @{ day = $script:vtDay; n = [int]$script:vtCount }
             cache      = $script:State.cache
             pending    = $script:Pending
             vtPoll     = $script:VtPoll
@@ -300,7 +299,7 @@ function Invoke-Vt([string]$method, [string]$url) {
     # returns: parsed object | 'NotFound' | $null (quota/error/give up)
     if (-not $Config.vt_api_key) { return $null }
     $today = (Get-Date).ToString('yyyyMMdd')
-    if ($script:vtDay -ne $today) { $script:vtDay = $today; $script:vtCount = 0; $script:vtLow = 0 }
+    if ($script:vtDay -ne $today) { $script:vtDay = $today; $script:vtCount = 0 }
     if ($script:vtCount -ge $Config.vt_daily_cap) { return $null }
     while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Update-Heartbeat; Start-Sleep -Seconds 1 }
     try {
@@ -566,10 +565,11 @@ function Repair-Quarantine {
 }
 
 # ---------------------------------------------------------------- classification
-function Test-LogOnlyToken([string]$ruleName) {
-    # yara_soft_rules: exact names of rules shown to hit clean software (generic code as a family
-    # marker) - logged and left to VT like a HackTool hit, whatever tokens the name carries.
-    if (@($Config.yara_soft_rules) -contains $ruleName) { return $true }
+function Test-LogOnlyToken([string]$ruleName, [bool]$signed = $false) {
+    # yara_soft_rules: exact names of rules shown to hit clean SIGNED software (generic code as a family
+    # marker) - for a validly signed file logged and left to VT like a HackTool hit; an unsigned file
+    # (a fresh stealer build VT may not know) is quarantined as usual.
+    if (@($Config.yara_soft_rules) -contains $ruleName) { return $signed }
     # Token match, not substring. Any malware-class name token => never log-only;
     # a rule like MAL_Cheat_Loader_Stealer must quarantine even though it carries "Cheat".
     $toks = @(($ruleName.ToUpper()) -split '[^A-Z0-9]+')
@@ -738,11 +738,12 @@ function Get-VtTier([string]$path, [bool]$isPe, [string]$image, [bool]$softHit) 
 }
 
 function Test-LowShareLeft([switch]$Dequeued) {
-    # queued low-risk files count as already spent, so the queue never holds more of them than the
-    # share can serve; a file just taken off the queue only needs a lookup left for itself
+    # low-risk files may look up only while TODAY'S TOTAL stays under cap - reserve, so the reserve is
+    # still free however the earlier lookups were split. Queued low-risk files count as already spent
+    # (one per distinct hash - copies share a lookup); a file just taken off the queue only needs itself.
     $share = [Math]::Max(0, $Config.vt_daily_cap - $Config.vt_reserve_high)
-    $used = if ($script:vtDay -eq (Get-Date).ToString('yyyyMMdd')) { [int]$script:vtLow } else { 0 }
-    $queued = if ($Dequeued) { 0 } else { @($script:VtQueue | Where-Object { [int]$_.tier -ge 3 }).Count }
+    $used = if ($script:vtDay -eq (Get-Date).ToString('yyyyMMdd')) { [int]$script:vtCount } else { 0 }
+    $queued = if ($Dequeued) { 0 } else { @($script:VtQueue | Where-Object { [int]$_.tier -ge 3 } | ForEach-Object { if ($_.sha) { $_.sha } else { $_.path } } | Select-Object -Unique).Count }
     return ($used + $queued) -lt $share
 }
 
@@ -765,19 +766,20 @@ function Invoke-VtQueueStep {
         $q = $script:VtQueue[$i]
         $script:VtQueue = @(for ($k = 0; $k -lt @($script:VtQueue).Count; $k++) { if ($k -ne $i) { $script:VtQueue[$k] } })
         $script:DeferredFirst = if ($q.deferredFirst) { [int64]$q.deferredFirst } else { $null }   # keeps the 3-day give-up
-        Process-File $q.path $q.image 0 ([bool]$q.isPe) $q.created -VtNow -Tier $(if ($null -ne $q.tier) { [int]$q.tier } else { 1 })
+        Process-File $q.path $q.image 0 ([bool]$q.isPe) $q.created -VtNow -Tier $(if ($null -ne $q.tier) { [int]$q.tier } else { 1 }) -Prior $q
         $script:DeferredFirst = $null
         if ($q.sha -and (Get-CacheVerdict ([string]$q.sha))) {
             $same = @($script:VtQueue | Where-Object { $_.sha -eq $q.sha })
             $script:VtQueue = @($script:VtQueue | Where-Object { $_.sha -ne $q.sha })
-            foreach ($d in $same) { Process-File $d.path $d.image 0 ([bool]$d.isPe) $d.created -VtNow -Tier ([int]$d.tier) }
+            foreach ($d in $same) { Process-File $d.path $d.image 0 ([bool]$d.isPe) $d.created -Tier ([int]$d.tier) }   # no -VtNow: a copy changed since re-queues instead of waiting for the slot
         }
     }
 }
 
-function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false, $created = $null, [switch]$VtNow, [int]$Tier = -1) {
+function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$isPe = $false, $created = $null, [switch]$VtNow, [int]$Tier = -1, $Prior = $null) {
     # -VtNow: called from the VT queue with the rate slot free (look up now, don't queue again)
     # -Tier: the queue priority it was given (see Get-VtTier); -1 = work it out here
+    # -Prior: its VT queue entry - same bytes under the same rules reuse that YARA scan (no 2nd scan or log row)
     $hold = $null
     Update-Heartbeat   # a burst of hundreds of settled files is checked in one loop pass
     # $created may come back from state.json as text after a restart: accept a date or nothing
@@ -841,15 +843,17 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
         # --- YARA layer (local, free). $null = engine unavailable/failed -> fall through to VT, never "clean"
         # Record the generation before the scan. VT can finish after an administrator updates the rules.
         $scanRules = [string](Get-RulesStamp)
-        $yara = Invoke-Yara $path (Join-Path $RulesDir 'core.bin')
+        $reused = $Prior -and $Prior.yaraOk -eq $true -and [string]$Prior.sha -eq $sha -and [string]$Prior.rules -eq $scanRules
+        $yara = if ($reused) { @{ ok = $true; hits = @($Prior.hits) } } else { Invoke-Yara $path (Join-Path $RulesDir 'core.bin') }
         $soft = @(); $hard = @(); $signer = $null
         if ($yara) {
-            $hard = @($yara.hits | Where-Object { -not (Test-LogOnlyToken $_) })
-            $soft = @($yara.hits | Where-Object { Test-LogOnlyToken $_ })
-            if ($hard.Count -gt 0 -and $Config.vt_api_key) {
+            if (@($yara.hits).Count -gt 0) {
                 # read while $hold still denies writers: the signature checked belongs to the scanned bytes
                 try { $sig = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop; if ($sig.Status -eq 'Valid') { $signer = [string]$sig.SignerCertificate.Subject } } catch { }
             }
+            $hard = @($yara.hits | Where-Object { -not (Test-LogOnlyToken $_ ([bool]$signer)) })
+            $soft = @($yara.hits | Where-Object { Test-LogOnlyToken $_ ([bool]$signer) })
+            if (-not $Config.vt_api_key) { $signer = $null }   # no second opinion possible without a key
         }
         $hold.Dispose()   # verdict bytes fixed; the move below needs the file free
         if ($yara) {
@@ -876,7 +880,7 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
                 $null = Invoke-Quarantine $path $sha $reason $image $isPe
                 return
             }
-            if ($soft.Count -gt 0) {
+            if ($soft.Count -gt 0 -and -not $reused) {
                 # a HackTool-class local hit is recorded, but VT still gets a say: a crack with a bundled
                 # stealer must not be waved through by a weak local label
                 Write-Log 'info' "yara log-only hit ($($soft -join ', ')): $path" @{ verdict = 'logged'; sha256 = $sha; yara = @($soft); image = $image }
@@ -907,18 +911,23 @@ function Process-File([string]$path, [string]$image, [int]$retries = 0, [bool]$i
             Write-Log 'info' "yara clean, $scope : $path" @{ verdict = 'clean'; sha256 = $sha; image = $image }
             return
         }
+        # same bytes already uploaded and still being analysed: no lookup or 2nd upload - check again in
+        # 10 min, by when that analysis has usually cached its verdict for every copy
+        if (@($script:VtPoll | Where-Object { $_.sha256 -eq $sha }).Count -gt 0) {
+            Write-Log 'info' "same file already uploaded to VT, waiting for its analysis: $path" @{ sha256 = $sha; image = $image }
+            Add-Deferred $path $image $isPe
+            return
+        }
         # rate slot busy (or others already waiting): queue the lookup and move on, so the next file's
         # YARA scan - and any quarantine - doesn't wait behind VT. The queue re-runs this whole check
         # later (file gone, changed or allowlisted by then is handled like any new file).
         if (-not $VtNow -and (@($script:VtQueue).Count -gt 0 -or -not (Test-VtSlotFree))) {
             if (@($script:VtQueue | Where-Object { $_.path -eq $path }).Count -eq 0) {
-                $script:VtQueue += @{ path = $path; image = $image; isPe = $isPe; created = $c; deferredFirst = $script:DeferredFirst; tier = $tier; sha = $sha }
+                $script:VtQueue += @{ path = $path; image = $image; isPe = $isPe; created = $c; deferredFirst = $script:DeferredFirst; tier = $tier; sha = $sha; rules = $scanRules; yaraOk = [bool]$yara; hits = @($(if ($yara) { $yara.hits })) }
             }
             return
         }
-        $vtBefore = $script:vtCount
         $v = Get-VtVerdict $sha
-        if ($tier -ge 3 -and $script:vtCount -gt $vtBefore) { $script:vtLow++ }
         if ($v -eq 'NotFound') {
             $ext = [IO.Path]::GetExtension($path).ToLower()
             # upload executables only. Scripts/.reg/.lnk - downloaded or not - get a private hash lookup
@@ -1131,7 +1140,7 @@ function Write-Status {
         [ordered]@{
             heartbeat = $now.ToUniversalTime().ToString('o'); version = $FileGateVersion
             defenderRtp = $script:rtp; vtKey = [bool]$Config.vt_api_key; vtUsedToday = $used; vtCap = $Config.vt_daily_cap
-            vtReserve = $Config.vt_reserve_high; vtLowUsed = $(if ($script:vtDay -eq $now.ToString('yyyyMMdd')) { [int]$script:vtLow } else { 0 })
+            vtReserve = $Config.vt_reserve_high
             sysmon = ((Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status -eq 'Running') -and ($script:channelOk -ne $false)
             yara = (Test-Path -LiteralPath (Join-Path $RulesDir 'core.bin')) -and (Test-Path -LiteralPath (Join-Path $BinDir 'yara64.exe')) -and ($script:yaraOk -eq $true)
             waiting = $script:Pending.Count + @($script:Deferred).Count + @($script:VtPoll).Count + @($script:RetryQueue).Count + @($script:VtQueue).Count
@@ -1237,7 +1246,6 @@ try {
         $script:State = @{ bookmark = [long]$raw.bookmark; cache = @{} }
         $script:vtDay = [string]$raw.vt.day
         $script:vtCount = [int]$raw.vt.n
-        $script:vtLow = [int]$raw.vt.low
         $raw.cache.PSObject.Properties | ForEach-Object { $script:State.cache[$_.Name] = [string]$_.Value }
         if ($raw.pending)    { foreach ($p in $raw.pending.PSObject.Properties) { $script:Pending[$p.Name] = ConvertTo-Hashtable $p.Value } }
         if ($raw.vtPoll)     { foreach ($e in @($raw.vtPoll))     { $script:VtPoll     += (ConvertTo-Hashtable $e) } }
