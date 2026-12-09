@@ -198,7 +198,7 @@ Remove-Item "$env:ProgramFiles\FileGate" -Recurse -Force    # program, logs, qua
 
 | Test | Expected | How |
 |---|---|---|
-| Self-test | Quarantined (YARA path) + toast | Automatic at the end of Setup |
+| Self-test | Quarantined (YARA path) + toast, then removed from quarantine by Setup | Automatic at the end of Setup |
 | EICAR test file | Quarantined (VirusTotal path, ~60 engines) | Create it by hand: paste the EICAR string from eicar.org into Notepad, save as `eicar.com`. Your antivirus will grab it first unless the folder is excluded there — FileGate still sees it. |
 | AMTSO PUA test file | **Logged, not quarantined** (crack/HackTool policy) | amtso.org → Security Features Check → potentially unwanted application |
 | Restore | File appears in `Restored\`, not re-quarantined when copied | FileGate app → Quarantine → Restore selected... |

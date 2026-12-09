@@ -427,7 +427,11 @@ if (-not $UpdateRules) {
     }
     if ($passed) {
         Write-Host 'SELF-TEST PASSED: Sysmon saw the file, YARA flagged it, and it was quarantined, locked and recorded.' -ForegroundColor Green
-        Write-Host '(It shows in the FileGate app''s Quarantine tab - restore it to try that out, or just leave it.)'
+        # tidy up: only this run's test file (exact name found above) and its record; the app's list
+        # updates on the watcher's next status write (within 30 s)
+        Remove-Item -LiteralPath $qf[0].FullName, ($qf[0].FullName + '.json') -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $qf[0].FullName) { Write-Host '(Could not remove the test file from quarantine - delete it in the FileGate app.)' -ForegroundColor Yellow }
+        else { Write-Host '(Test file removed from quarantine.)' -ForegroundColor DarkGray }
     } else {
         Write-Host "SELF-TEST FAILED: the test file was not quarantined within $([int]($i * 2)) s." -ForegroundColor Red
         Write-Host "Check $Root\Logs\filegate-$(Get-Date -Format yyyyMMdd).jsonl and the Sysmon service, then re-run Setup." -ForegroundColor Red
