@@ -272,13 +272,22 @@ function Get-AllowList {
 }
 
 # ---------------------------------------------------------------- VirusTotal
+function Update-Heartbeat {
+    # a VT queue (one lookup per vt_min_interval_sec) can keep the main loop busy for many minutes:
+    # keep status.json fresh meanwhile, or the app and tray call a working watcher "stuck" after 10 min
+    if ([datetime]::UtcNow.Ticks - $script:statusTicks -le 30 * $TicksPerSec) { return }
+    $ctx = $script:LogCtx; $script:LogCtx = $null   # a status warning is not about the file being checked
+    try { Write-Status } finally { $script:LogCtx = $ctx }
+    $script:statusTicks = [datetime]::UtcNow.Ticks
+}
+
 function Invoke-Vt([string]$method, [string]$url) {
     # returns: parsed object | 'NotFound' | $null (quota/error/give up)
     if (-not $Config.vt_api_key) { return $null }
     $today = (Get-Date).ToString('yyyyMMdd')
     if ($script:vtDay -ne $today) { $script:vtDay = $today; $script:vtCount = 0 }
     if ($script:vtCount -ge $Config.vt_daily_cap) { return $null }
-    while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Start-Sleep -Seconds 1 }
+    while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Update-Heartbeat; Start-Sleep -Seconds 1 }
     try {
         $r = Invoke-RestMethod -Method $method -Uri $url -Headers @{ 'x-apikey' = $Config.vt_api_key } -TimeoutSec 30
         $script:vtCount++; $script:lastVt = Get-Date
@@ -361,7 +370,7 @@ function Start-VtUpload([string]$path, [string]$sha256) {
     try {
         $size = (Get-Item -LiteralPath $path -ErrorAction Stop).Length
         if ($size -gt 32MB) { Write-Log 'info' "vt upload skipped (over 32MB): $path"; return 'too-big' }
-        while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Start-Sleep -Seconds 1 }
+        while (((Get-Date) - $script:lastVt).TotalSeconds -lt $Config.vt_min_interval_sec) { Update-Heartbeat; Start-Sleep -Seconds 1 }
         # ALWAYS upload a private copy, and only if it is byte-identical to the file we judged:
         # this elevated process must not read a user path that a junction may now redirect to an
         # admin-only file (it would be published on VT). Fixed name also avoids PS 5.1 -> curl -F

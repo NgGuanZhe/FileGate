@@ -44,8 +44,13 @@ function Remove-FromStatus([string]$quarName) {
         # temp file + replace (own temp name - the watcher uses status.json.tmp): the app never reads half a file
         $tmp = $stPath + '.restore.tmp'
         $st | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
-        [IO.File]::Replace($tmp, $stPath, $null)   # one-step swap: readers see the old file or the new one, never none
+        # one-step swap: readers see the old file or the new one, never none. The app/tray read it every
+        # few seconds and a read in progress blocks the swap: retry briefly
+        for ($i = 0; $i -lt 10; $i++) {
+            try { [IO.File]::Replace($tmp, $stPath, [NullString]::Value); break } catch { Start-Sleep -Milliseconds 100 }
+        }
     } catch { }
+    if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }   # gave up: the watcher rewrites it within 30 s
 }
 
 function Add-Activity($entry) {
